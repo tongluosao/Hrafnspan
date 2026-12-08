@@ -1,0 +1,25 @@
+[package]
+name = "hrafnspan-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "安装器：把绿色包复制到用户目录、写卸载项与开始菜单快捷方式（可选注册服务）"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+hrafnspan-common = { workspace = true }
+hrafnspan-update = { workspace = true }
+tracing = { workspace = true }
+
+[target."cfg(windows)".dependencies]
+# 驱动安装/卸载/状态查询都走 hrafnspan-vdd：提权动作只有这一条路径。
+hrafnspan-vdd = { workspace = true }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+] }

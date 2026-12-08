@@ -1,0 +1,13 @@
+[package]
+name = "hrafnspan-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# 只用来在单测里确认审计行是合法 JSON。
+serde_json = { workspace = true }

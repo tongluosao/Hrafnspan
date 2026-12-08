@@ -1,0 +1,21 @@
+[package]
+name = "hrafnspan-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+tracing = { workspace = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+hrafnspan-common = { workspace = true }
+hrafnspan-punch = { workspace = true }
+hmac = "0.12"
+sha2 = "0.10"
+
+[dev-dependencies]
+hrafnspan-punch = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+# examples/punch_probe.rs：现场探针直接打印打洞链路日志（HRAFNSPAN_LOG 控制级别）。
+tracing-subscriber = { workspace = true }

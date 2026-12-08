@@ -1,0 +1,147 @@
+name: Release Windows
+
+# 触发方式：
+#   1) 推送 v<版本> 标签（如 v0.1 或 v0.1.0）——版本号取自标签，并附到 GitHub Release；
+#   2) 手动 workflow_dispatch——可在 Run workflow 里填版本号，不带标签时用的是
+#      Cargo.toml 的版本，产物只作为 Actions artifact 保存。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（x.y.z，留空则用 Cargo.toml 的版本）
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建安装版与便携版
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 安装 Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          # qtshadertools：RinUI 的 Qt5Compat.GraphicalEffects 在部署期会被 windeployqt 追到 Qt6ShaderTools.dll
+          modules: qt5compat qtshadertools
+          cache: true
+
+      - name: 配置 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 关闭 Defender 实时扫描（加速编译）
+        shell: pwsh
+        # runner 上的实时扫描会显著拖慢 cargo/ninja 的大量小文件读写。
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", 'C:\ProgramData\chocolatey')) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "跳过 $p：$($_.Exception.Message)" }
+          }
+
+      - name: 安装 Ninja 与 Inno Setup
+        shell: pwsh
+        # 镜像里已带 ninja 时不再走 choco；Inno 没有预装才装，省掉一次包管理开销。
+        run: |
+          if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) { choco install ninja --no-progress -y }
+          $iscc = @(Get-ChildItem 'C:\Program Files (x86)\Inno Setup*\ISCC.exe', 'C:\Program Files\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1)
+          if (-not $iscc) { choco install innosetup --no-progress -y }
+          $iscc = @(Get-ChildItem 'C:\Program Files (x86)\Inno Setup*\ISCC.exe', 'C:\Program Files\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1)
+          if (-not $iscc) { throw '找不到 ISCC.exe' }
+          "INNO_SETUP=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "ISCC = $($iscc.FullName)"
+
+      - name: 确定版本号
+        id: version
+        shell: pwsh
+        run: |
+          $line = (Select-String -Path Cargo.toml -Pattern '^version = ' | Select-Object -First 1).Line
+          $cargoVersion = ($line -split '"')[1]
+          $v = "${{ inputs.version }}".Trim()
+          if (-not $v -and $env:GITHUB_REF -like 'refs/tags/v*') { $v = ($env:GITHUB_REF -replace '^refs/tags/v', '') }
+          if (-not $v) { $v = $cargoVersion }
+          # 标签允许两段式（v0.1），内部版本统一成三段（0.1.0）。
+          if ($v -match '^\d+\.\d+$') { $v = "$v.0" }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "版本号不合法：$v" }
+          # CMake 从 Cargo.toml 取版本写进 exe 版本资源；两者不一致时发布脚本末尾的断言会失败。
+          if ($v -ne $cargoVersion) { throw "版本号 $v 与 Cargo.toml（$cargoVersion）不一致" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 构建安装版与便携版
+        shell: pwsh
+        env:
+          QT_ROOT: ${{ env.QT_ROOT_DIR }}
+        run: |
+          ./scripts/release-windows.ps1 -Version $env:version -AllowNetwork -NoPdb
+
+      - name: 生成校验和
+        shell: pwsh
+        run: |
+          $ver = $env:version
+          $files = @(
+            "dist/release-$ver/hrafnspan-$ver-portable-win64.zip",
+            "dist/installer-$ver/hrafnspan-$ver-setup-win64.exe"
+          )
+          $lines = foreach ($f in $files) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "缺少产物：$f" }
+            (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $f)
+          }
+          $lines | Out-File -FilePath dist/SHA256SUMS.txt -Encoding utf8
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: 上传便携版
+        uses: actions/upload-artifact@v4
+        with:
+          name: hrafnspan-${{ env.version }}-portable-win64
+          path: dist/release-${{ env.version }}/hrafnspan-${{ env.version }}-portable-win64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传安装版
+        uses: actions/upload-artifact@v4
+        with:
+          name: hrafnspan-${{ env.version }}-setup-win64
+          path: dist/installer-${{ env.version }}/hrafnspan-${{ env.version }}-setup-win64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传校验和
+        uses: actions/upload-artifact@v4
+        with:
+          name: hrafnspan-${{ env.version }}-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/release-${{ env.version }}/hrafnspan-${{ env.version }}-portable-win64.zip
+            dist/installer-${{ env.version }}/hrafnspan-${{ env.version }}-setup-win64.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

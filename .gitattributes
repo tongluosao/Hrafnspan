@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.dll binary
+# 第三方原样文件：签名驱动与发行哈希清单必须逐字节保留，不能被 eol 归一化改写
+third_party/vdd/** binary
+*.exe binary

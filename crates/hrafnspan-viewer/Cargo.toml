@@ -1,0 +1,35 @@
+[package]
+name = "hrafnspan-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hrafnspan-relay = { workspace = true }
+hrafnspan-punch = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+hrafnspan-common = { workspace = true }
+hrafnspan-clipboard = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-client = { workspace = true }
+hrafnspan-auth = { workspace = true }
+hrafnspan-signal = { workspace = true }
+hrafnspan-linkcode = { workspace = true }
+hrafnspan-audio = { workspace = true }
+hrafnspan-files = { workspace = true }
+hrafnspan-discovery = { workspace = true }
+hrafnspan-record = { workspace = true }
+hrafnspan-codec = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }

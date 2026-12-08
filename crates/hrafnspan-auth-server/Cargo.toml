@@ -1,0 +1,15 @@
+[package]
+name = "hrafnspan-auth-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared host pairing, durable controller trust and admission guards"
+
+[dependencies]
+anyhow = { workspace = true }
+tracing = { workspace = true }
+hrafnspan-auth = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-transport = { workspace = true }
+hrafnspan-linkcode = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time"] }

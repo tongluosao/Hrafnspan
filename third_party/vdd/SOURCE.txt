@@ -1,0 +1,42 @@
+Virtual Display Driver —— 来源与版本固定（pin）记录
+=========================================================
+
+上游仓库
+  https://github.com/VirtualDrivers/Virtual-Display-Driver
+release tag
+  26.12.3
+  页面：https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3
+release 资产
+  VirtualDisplayDriver-x64.Driver.Only.zip
+  SHA-256: 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066
+本目录文件（全部来自该 zip，字节未改动）
+  MttVDD.inf / MttVDD.dll / MttVDD.cat / vdd_settings.xml
+  逐一哈希见同目录 SHA256SUMS。
+
+源码包与子模块
+  源码 tarball/zip（仅用于合规审查，不随安装包分发）：
+    Virtual-Display-Driver-26.12.3
+  其中的 Git submodule：
+    ThirdParty/Windows-Driver-Frameworks @ 3b9780e
+    https://github.com/microsoft/Windows-Driver-Frameworks
+    LICENSE = MIT (Copyright (c) 2015 Microsoft)
+  注意：GitHub 的 Download ZIP 不含 submodule 内容；要从源码构建必须先
+  git submodule update --init。本仓库不分发该子模块，也不把它当许可证
+  授权使用（它是 WDF 框架的 MIT，不是 Driver.cpp 的授权来源）。
+
+驱动二进制事实（安装器据此校验，改版本必须重新核对）
+  MttVDD.cat / MttVDD.dll 的 Authenticode 状态 = Valid
+  签名者 CN = SignPath Foundation
+  证书 thumbprint = 3CF8CF26D8BA266C3A483AB7D26D4A818E317D76（安装时导入
+  Cert:\LocalMachine\TrustedPublisher，卸载不删除）
+  INF：ClassGUID {4D36E968-E325-11CE-BFC1-08002BE10318}(Display)
+       DriverVer 12/03/2026,26.12.3.103，硬件 ID Root\MttVDD
+       UpperFilters=IndirectKmd，UMDF 2.25.0，IddCx0102
+       ServiceBinary=%12%\UMDF\MttVDD.dll
+
+升级流程（禁止自动追新）
+  1. 下载新 release 的 x64 Driver-Only 资产并记录 zip SHA-256；
+  2. 逐个核对 4 个文件哈希与 Authenticode 签名者；
+  3. 更新本文件、SHA256SUMS、crates/hrafnspan-vdd/src/payload.rs 的
+     固定哈希，跑 cargo test -p hrafnspan-vdd；
+  4. 在真机上重跑安装/卸载/出屏验收，再改版本号。

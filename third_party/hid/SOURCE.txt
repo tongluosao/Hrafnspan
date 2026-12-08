@@ -1,0 +1,74 @@
+虚拟 HID 第三方组件 —— 来源与版本固定（pin）记录
+=========================================================
+
+本目录**不含二进制**。部署入口 fetch.ps1：
+  - VIIPER：用 viiper-pipe/build.ps1 从上游源码 + 本仓库补丁现场构建（Go 工具链）；
+  - usbip-win2：按 pin 下载官方 release。
+两者都校验 SHA-256，不符即中止（脚本非零退出，安装器必须据此失败）。
+
+--------------------------------------------------------------------------
+1) VIIPER（虚拟 USB 设备服务端，本项目 fork = 命名管道 IPC）
+--------------------------------------------------------------------------
+上游仓库      https://github.com/Alia5/VIIPER
+release tag   v0.9.0
+源码 zip      https://github.com/Alia5/VIIPER/archive/refs/tags/v0.9.0.zip
+zip 大小      702486 字节
+zip SHA-256   303c9ca3613863dc8eb9fa432f092d70b3240c514d898920199afa68b5651918
+许可证        GPL-3.0-or-later（Copyright (C) 2025-2026 Peter Repukat），见 LICENSE-VIIPER
+我们的修改    third_party/hid/viiper-pipe/src-overlay/（逐文件说明见其 NOTES.md）
+构建脚本      third_party/hid/viiper-pipe/build.ps1
+产物          viiper.exe
+产物大小      20385280 字节
+产物 SHA-256  04a88179735f270427b0df36cee428dba73d0cf0958068f82ba6dd6c2c86b0d8
+
+修改内容（GPLv3 §5(a) 修改声明）
+  - 新增 --api.pipe=<完整路径>（env VIIPER_API_PIPE）：控制命令与 bus/{busId}/{devId}
+    设备流都走 Windows 命名管道，指定后**不再创建任何 TCP API 监听**；
+  - 管道 ACL：D:P(A;;GA;;;SY)(A;;GA;;;OW)（SYSTEM + 对象属主），无网络暴露面；
+  - 其余行为与上游一致（未指定管道时逐字不变），USB/IP server 仍是 TCP 且只绑 127.0.0.1；
+  - go:embed bundle → go:embed all:bundle（上游源码 zip 的 bundle 目录只有 .gitignore）。
+
+为什么 USB/IP 仍是 TCP
+  usbip-win2 的已签名 UDE 驱动只接受 TCP 连接，这是驱动协议边界；改造后本机
+  唯一的 TCP 监听就是这个 USB/IP 端口（127.0.0.1，端口由系统分配），
+  控制面与设备流均为命名管道 IPC。
+
+构建（实测，2026-12-05）
+  pwsh -File third_party/hid/viiper-pipe/build.ps1 -OutDir <构建输出目录>
+  - Go 1.26.4，GOTOOLCHAIN=auto 自动切到 go.mod 要求的 1.27.2；
+  - GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct；GOSUMDB=sum.golang.google.cn；
+  - 本地上游 zip 与默认下载路径两次构建，产物字节与哈希完全一致；
+  - 固定 ldflags：main.Version / internal/codegen/common.Version = 0.9.0-hrafnspan.1、
+    Commit=hrafnspan-pipe、Date=2026-12-05T00:00:00Z（写死 Date 以保证可复现，ping 上报同一版本）。
+
+安装/运行事实
+  - 安装目录：%ProgramData%\Hrafnspan\third_party\hid\0.9.0\viiper.exe（setup/fetch.ps1 负责）；
+  - 启动参数（agent 侧）：--usb.addr 127.0.0.1:<随机端口> --api.pipe \\.\pipe\Hrafnspan.VIIPER.<pid>.<nonce>
+    --update-notify=none --no-tray（不再传 --api.addr）；
+  - 协议语义不变：一条连接一条命令，请求 = 路径[ 空格 载荷] + NUL，响应 = 单行 JSON 后断开；
+    设备流 = bus/{busId}/{devId} + NUL 后长连；错误 = RFC7807 {status,title,detail}；
+  - 真机冒烟：cargo run -p hrafnspan-hid --example smoke_viiper_pipe（需要外部 viiper.exe）。
+
+--------------------------------------------------------------------------
+2) usbip-win2（Windows USB/IP 客户端 + UDE 驱动）
+--------------------------------------------------------------------------
+上游仓库      https://github.com/vadimgrn/usbip-win2
+release       v.0.9.8.1
+release 资产  https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe
+大小          26083632 字节
+SHA-256       38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a
+许可证        BSD-2-Clause（Copyright (c) 2021-2026, Vadym Hrynchyshyn），见 LICENSE-USBIP
+
+安装（需要管理员；本仓库不代装，见 docs/THIRD-PARTY-HID.md §7/§9）
+  - 运行 USBip-0.9.8.1-x64.exe，按提示安装 UDE 驱动（可能需要重启）；
+  - 确认 usbip.exe 在 PATH：VIIPER 的自动挂载依赖它。
+
+--------------------------------------------------------------------------
+3) 校验清单
+--------------------------------------------------------------------------
+SHA256SUMS（本目录）：
+  04a88179735f270427b0df36cee428dba73d0cf0958068f82ba6dd6c2c86b0d8  viiper.exe
+  38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a  USBip-0.9.8.1-x64.exe
+
+完整对应源码（GPL-3.0 §6）：上游 v0.9.0 源码 + 本仓库 third_party/hid/viiper-pipe/
+（src-overlay 补丁 + build.ps1 + NOTES.md），可按上述命令重建等价二进制。

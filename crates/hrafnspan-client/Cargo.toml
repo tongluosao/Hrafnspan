@@ -1,0 +1,33 @@
+[package]
+name = "hrafnspan-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "平台无关的控制端核心：连接、握手、收帧、解码、统计"
+
+[dependencies]
+hrafnspan-relay = { workspace = true }
+# 打洞退避表（BackOff 的 cone/sym 序列）直接复用，别在客户端再抄一份节奏。
+hrafnspan-punch = { workspace = true }
+hrafnspan-linkcode = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { version = "1", features = ["net", "io-util", "time", "macros", "rt"] }
+hrafnspan-auth = { workspace = true }
+hrafnspan-codec = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-transport = { workspace = true }
+hrafnspan-tls = { workspace = true }
+hrafnspan-quic = { workspace = true }
+hrafnspan-files = { workspace = true }
+hrafnspan-record = { workspace = true }
+hrafnspan-discovery = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time"] }
+hrafnspan-capture = { workspace = true }
+# 只用于校验文件摘要，不必成为客户端核心依赖
+sha2 = "0.10"
+hrafnspan-linkcode = { workspace = true }

@@ -1,0 +1,50 @@
+// Hrafnspan 主程序的 Windows 版本资源（VERSIONINFO）。
+//
+// 为什么放在 installer/ 而不是 ui/shell/：
+//   ui/shell/** 属于 S1，版本号唯一来源是 Cargo.toml 的 [workspace.package] version；
+//   安装包脚本（scripts/release-windows.ps1）已经用同一个版本号给 setup.exe 打版本信息，
+//   主程序这边缺的只是一份 .rc —— 放在这里，S1 在 CMakeLists 里挂两行就够，不用自己写。
+//
+// S1 用法（ui/shell/CMakeLists.txt，放在 set_target_properties 之前）：
+//   if (WIN32)
+//       target_sources(hrafnspan-shell PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../installer/hrafnspan-version.rc)
+//   endif ()
+//
+// 版本号改了这里不跟着改会显示旧版本：scripts/release-windows.ps1 打包时会读主程序
+// FileVersion，与 Cargo.toml 不一致就打警告（不阻断，发布说明里人工确认）。
+
+#include <winver.h>
+
+#define OR_VERSION_MAJOR 0
+#define OR_VERSION_MINOR 3
+#define OR_VERSION_PATCH 0
+#define OR_VERSION_BUILD 0
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    OR_VERSION_MAJOR,OR_VERSION_MINOR,OR_VERSION_PATCH,OR_VERSION_BUILD
+ PRODUCTVERSION OR_VERSION_MAJOR,OR_VERSION_MINOR,OR_VERSION_PATCH,OR_VERSION_BUILD
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "Hrafnspan"
+            VALUE "FileDescription",  "Hrafnspan 桌面外壳"
+            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "InternalName",     "Hrafnspan"
+            VALUE "LegalCopyright",   "AGPL-3.0-or-later"
+            VALUE "OriginalFilename", "Hrafnspan.exe"
+            VALUE "ProductName",      "Hrafnspan"
+            VALUE "ProductVersion",   "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

@@ -1,0 +1,22 @@
+[package]
+name = "hrafnspan-quic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["net", "time", "io-util"] }
+bytes = "1"
+# 控制端 UDP 套接字要显式放大 SO_RCVBUF：std 的 set_recv_buffer_size 从 1.9x 才有，
+# 版本面太窄；socket2 是 std 的薄封装，仓库里 hrafnspan-discovery 已经在用。
+socket2 = "0.6"
+tracing = "0.1"
+thiserror = "2"
+hrafnspan-tls = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-transport = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

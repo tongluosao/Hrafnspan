@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  输入注入与控制端外接键盘过滤。
+  canPerformGestures 是 dispatchGesture 的前提；事件类型只订阅窗口切换，
+  因为本服务只需要一个「系统已绑定」的通道，不采集屏幕内容、不读文本。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canPerformGestures="true"
+    android:canRequestFilterKeyEvents="true"
+    android:notificationTimeout="100" />

@@ -1,0 +1,36 @@
+[package]
+name = "hrafnspan-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Windows 专有的采集后端（DXGI 桌面复制、光标、显示器模式、电源）才需要这套绑定；
+# 标成 cfg(windows) 之后，非 Windows 目标（Android 控制端）只编译 synthetic 后端，
+# 不会把整个 windows crate 的编译负担也拖过去——它在别的平台甚至编译不过。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    # §4.10：判断"现在是不是独占全屏/D3D 会话"要 SHQueryUserNotificationState。
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

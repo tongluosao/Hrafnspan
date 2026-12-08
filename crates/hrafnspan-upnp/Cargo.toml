@@ -1,0 +1,12 @@
+[package]
+name = "hrafnspan-upnp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+# 协议细节交给成熟实现：igd-next 管 IGD（SSDP + SOAP），natpmp 管 NAT-PMP。
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+natpmp = "0.5"
+tokio = { version = "1", features = ["rt", "net", "time"] }

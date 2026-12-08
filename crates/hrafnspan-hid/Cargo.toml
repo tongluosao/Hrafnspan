@@ -1,0 +1,31 @@
+[package]
+name = "hrafnspan-hid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "虚拟 HID 输入后端：VIIPER 独立进程 + usbip-win2 UDE 驱动的托管与回退"
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+# 回退路径直接复用现有注入器（SendInput），不另写一套：
+# 两套注入代码会随时间漂移，回退时行为与"没开 HID"必须完全一致。
+hrafnspan-input = { workspace = true }
+hrafnspan-proto = { workspace = true }
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_IO",
+    # 命名管道 IPC：PipeStream 用 CreateFileW/ReadFile/WriteFile，
+    # 单测还要在进程内用 CreateNamedPipeW 起一个对照服务器。
+    "Win32_System_Pipes",
+] }

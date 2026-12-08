@@ -1,0 +1,57 @@
+[package]
+name = "hrafnspan-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hrafnspan-relay = { workspace = true }
+hrafnspan-punch = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+# SO_LINGER(0) 立刻发 RST 用：tokio 的 TcpStream::set_linger 已被弃用，
+# 这里直接用 std 的薄封装（hrafnspan-discovery / hrafnspan-quic 已经在用同一个版本）。
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+hrafnspan-auth = { workspace = true }
+hrafnspan-auth-server = { workspace = true }
+hrafnspan-common = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-capture = { workspace = true }
+hrafnspan-codec = { workspace = true }
+hrafnspan-transport = { workspace = true }
+hrafnspan-input = { workspace = true }
+# 虚拟 HID 输入：VIIPER 子进程 + usbip-win2 的托管与回退。默认关闭。
+hrafnspan-hid = { workspace = true }
+hrafnspan-clipboard = { workspace = true }
+hrafnspan-tls = { workspace = true }
+hrafnspan-quic = { workspace = true }
+hrafnspan-files = { workspace = true }
+hrafnspan-audio = { workspace = true }
+hrafnspan-discovery = { workspace = true }
+hrafnspan-vdd = { workspace = true }
+hrafnspan-linkcode = { workspace = true }
+hrafnspan-signal = { workspace = true }
+# UPnP / NAT-PMP 端口映射（--upnp）：把直连监听端口映射到公网。
+hrafnspan-upnp = { workspace = true }
+hrafnspan-service = { workspace = true }
+# 安全桌面（UAC）采集：只读消费提权服务落下的 PNG/JSONL，见 src/secure_helper.rs。
+hrafnspan-elevate = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# 虚拟显示器的「切成主屏」要走 user32 的 ChangeDisplaySettingsExW，而 hrafnspan-capture
+# 只暴露「改模式」不暴露「改桌面拓扑」，所以由 agent 自己持有这条依赖。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    # 安全桌面串流要按「当前进程所在会话」拼共享内存/管道名（Local\...<session>.<nonce>）。
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
+[dev-dependencies]
+hrafnspan-client = { workspace = true }
+hrafnspan-mobile = { path = "../hrafnspan-mobile" }

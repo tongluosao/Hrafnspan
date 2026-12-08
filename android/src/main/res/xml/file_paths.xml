@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 只暴露 cache 下的日志包目录：日志本体在 filesDir，不直接交出去。 -->
+<paths>
+    <cache-path name="log-exports" path="log-exports/" />
+</paths>

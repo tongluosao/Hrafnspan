@@ -1,0 +1,43 @@
+[package]
+name = "hrafnspan-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "被控端服务骨架：会话枚举、在用户会话里拉起 helper、命名管道控制面"
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+url = "2"
+hrafnspan-common = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-update = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+
+[target."cfg(windows)".dependencies]
+hrafnspan-auth-server = { workspace = true }
+hrafnspan-linkcode = { workspace = true }
+hrafnspan-transport = { workspace = true }
+hrafnspan-tls = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_EventLog",
+    "Win32_System_Environment",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_UI_Shell",
+] }
+
+[target."cfg(windows)".dev-dependencies]
+hrafnspan-auth = { workspace = true }
+hrafnspan-client = { workspace = true }

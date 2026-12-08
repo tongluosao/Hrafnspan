@@ -1,0 +1,106 @@
+name: CI
+
+# 只对 main 的 push / PR 触发：其他分支与 tag 不烧 runner。
+# 这里不跑任何需要 GPU、桌面会话、真机或 Qt 的用例；那些留在本地脚本里。
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  # 同一分支的新提交取消旧任务，避免排队浪费额度。
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 失败时打印完整回溯；CI 上没有增量编译收益，关掉也省缓存体积。
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rust:
+    name: Rust（fmt / clippy / test）
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（全工作区、全 target，warnings 即错误）
+        # 与 scripts/lint.ps1 的口径一致；hrafnspan-mobile 在 host 上也能 check，
+        # 不要为了省几十秒把它排除，否则 CI 与本地门禁会分叉。
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元测试
+        # 需要真机/GPU/桌面会话的用例已在代码里标 #[ignore]，这里只跑默认集合。
+        run: cargo test --workspace --all-targets
+
+      - name: 命名政策检查（可选）
+        shell: pwsh
+        # 禁用词表故意不进仓库。secret 配了就查，没配就跳过。
+        env:
+          HRAFNSPAN_DENYLIST_TEXT: ${{ secrets.HRAFNSPAN_DENYLIST_TEXT }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:HRAFNSPAN_DENYLIST_TEXT)) {
+            Write-Host "没有配置 HRAFNSPAN_DENYLIST_TEXT，跳过命名检查"
+            exit 0
+          }
+          $path = Join-Path $env:RUNNER_TEMP "denylist.txt"
+          [System.IO.File]::WriteAllText($path, $env:HRAFNSPAN_DENYLIST_TEXT, (New-Object System.Text.UTF8Encoding($false)))
+          $env:HRAFNSPAN_DENYLIST = $path
+          ./scripts/check-naming.ps1
+
+  android:
+    name: Android（Kotlin/JVM 单测）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 安装编译用平台
+        # runner 自带 Android SDK 与 sdkmanager（ANDROID_HOME 已设）。
+        # 不用 android-actions/setup-android：它默认安装早已下架的 "tools" 包，会直接失败。
+        # build.gradle.kts 用 compileSdk 37 + compileSdkMinor 2（AGP 9），对应平台包 android-37.2。
+        run: |
+          SM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SM" ] || SM="$(command -v sdkmanager)"
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" "platforms;android-37.2" "build-tools;37.0.0"
+
+      - name: 准备 Gradle 9.9.2 与缓存
+        # 仓库没有 gradle wrapper（android/gradlew 不存在），由 action 下载指定版本。
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.2"
+
+      - name: 单元测试（纯 JVM，不编 Rust）
+        # preBuild -> syncRustSo 会要求 aarch64-linux-android 的 .so；JVM 单测用不到它，
+        # 用 -x 跳过，避免在 CI 上搭 Android NDK 交叉工具链（成本高且不是本 job 的目标）。
+        # 在仓库根跑 -p android：别同时设 working-directory: android，否则路径会变成 android/android。
+        run: gradle -p android testDebugUnitTest --no-daemon -x syncRustSo
+
+  # server 作业刻意缺席：服务端是独立仓库，有自己的 .git；
+  # 按仓库边界不在这里引用它。服务端 CI 应放到该仓库自己的 workflow 里。

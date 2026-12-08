@@ -1,0 +1,37 @@
+Virtual Display Driver (VirtualDrivers)
+Copyright (c) 2024 Virtual Display
+Licensed under the MIT License (see LICENSE-MIT).
+
+Portions derived from the Microsoft Indirect Display Driver Sample.
+Copyright (c) Microsoft Corporation.
+Licensed under the Microsoft Public License (MS-PL) (see LICENSE-MS-PL).
+
+This directory is a separate third-party component distributed with
+Hrafnspan. It is not part of Hrafnspan's AGPL-licensed code and is
+not linked into it.
+
+Upstream: https://github.com/VirtualDrivers/Virtual-Display-Driver
+Version: 26.12.3
+Source: https://github.com/VirtualDrivers/Virtual-Display-Driver/tree/26.12.3
+
+重新分发范围说明（为什么这里只有 4 个文件）：
+
+- 本目录只放 release 资产 VirtualDisplayDriver-x64.Driver.Only.zip 里
+  **未经修改的已签名二进制**：MttVDD.inf / MttVDD.dll / MttVDD.cat 与
+  上游随包提供的默认配置 vdd_settings.xml。没有源码、没有打补丁、
+  没有重新签名。
+- 上游仓库的 ThirdParty/Windows-Driver-Frameworks 是一个 Git submodule
+  （pin @3b9780e，Microsoft，MIT 许可，见 SOURCE.txt）。它只提供 WDF
+  框架头文件，不是 Driver.cpp 的来源；MIT 与 MS-PL 是两个独立授权，
+  不能用子模块的 MIT 去覆盖 Driver.cpp 部分的 MS-PL。
+- 上游 MttVDD/Driver.cpp 头部为 "Copyright (c) Microsoft Corporation"，
+  源自微软 Windows-driver-samples 的 Indirect Display Driver Sample
+  （MS-PL）。因此本组件按 "MIT + MS-PL" 双重声明处理。
+- Hrafnspan 与驱动之间只有运行时接口：命名管道
+  \\.\pipe\MTTVirtualDisplayPipe、注册表
+  HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver 与 vdd_settings.xml
+  配置文件。没有静态/动态链接，属于独立程序之间的通信。
+
+许可证全文来源：MIT 取自上表 release 源码包的 LICENSE（逐字复制）；
+MS-PL 取自 SPDX license-list-data 的官方文本
+（https://spdx.org/licenses/MS-PL.json），逐字复制。

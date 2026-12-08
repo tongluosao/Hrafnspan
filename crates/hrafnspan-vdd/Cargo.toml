@@ -1,0 +1,22 @@
+[package]
+name = "hrafnspan-vdd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "虚拟显示器适配层：MTT VDD 的探测、配置与模式设置"
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

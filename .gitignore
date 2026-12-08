@@ -1,0 +1,41 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Qt / C++
+build/
+ui/shell/bin/
+*.user
+CMakeCache.txt
+CMakeFiles/
+/deploy/
+
+# IDE
+.vscode/
+.idea/
+
+# 第三方虚拟 HID 的构建产物（viiper-pipe/build.ps1 默认落在 out/）
+third_party/hid/viiper-pipe/out/
+third_party/hid/bin/
+
+# 本地文档（设计记录、工作日志、证据），不进仓库
+/docs-debug/
+
+# Runtime artifacts
+/artifacts/
+/dist/
+/bench-out/
+*.log
+*.etl
+
+# OS
+Thumbs.db
+Desktop.ini
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/.kotlin/
+
+# Wrangler（Cloudflare 工作目录，运行时生成）
+.wrangler/

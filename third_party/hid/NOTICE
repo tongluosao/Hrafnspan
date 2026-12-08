@@ -1,0 +1,53 @@
+VIIPER (Virtual Input over IP EmulatoR)
+Copyright (C) 2025-2026 Peter Repukat
+Licensed under the GNU General Public License v3.0 or later (see LICENSE-VIIPER).
+Upstream: https://github.com/Alia5/VIIPER
+Version pinned: 0.9.0 (source) + Hrafnspan 命名管道补丁（third_party/hid/viiper-pipe/）
+
+usbip-win2 (Windows USB/IP client + UDE driver)
+Copyright (c) 2021-2026, Vadym Hrynchyshyn <vadimgrn@gmail.com>
+Licensed under the BSD 2-Clause License (see LICENSE-USBIP).
+Upstream: https://github.com/vadimgrn/usbip-win2
+Version pinned: 0.9.8.1 (release asset USBip-0.9.8.1-x64.exe)
+
+This directory contains NO prebuilt VIIPER binary. It holds license texts,
+provenance, checksums, the Go patch sources and build scripts. viiper.exe is
+built from the pinned upstream source plus src-overlay/ by build.ps1 (the same
+build is invoked by fetch.ps1 at deploy time); USBip-0.9.8.1-x64.exe is
+downloaded by fetch.ps1. Neither is redistributed inside this repository.
+
+--------------------------------------------------------------------------
+Hrafnspan 侧的许可关系（为什么以独立进程方式集成）
+--------------------------------------------------------------------------
+
+1. 独立进程，不是单一作品。
+   Hrafnspan（AGPL-3.0-or-later）从不链接、不静态包含 VIIPER 的代码。
+   边界是本机命名管道：Hrafnspan 只用 \\.\pipe\Hrafnspan.VIIPER.<pid>.<nonce>
+   下发控制命令与设备流（协议语义与上游 TCP API 逐字相同），VIIPER 作为独立
+   可执行文件由 agent 启动。这与 GPL-3.0 的"独立程序通过进程边界通信"一致，
+   也与 VIIPER 上游 README 明确支持的用法一致（"allows for software written
+   utilizing VIIPER to **not be** licensed under the terms of the GPLv3"）。
+
+2. 对应源码的提供（GPL-3.0 §6）。
+   - 上游 v0.9.0 完整源码：https://github.com/Alia5/VIIPER/tree/v0.9.0
+     （源码 zip 的 SHA-256 与 pin 见 SOURCE.txt）。
+   - 本项目修改：third_party/hid/viiper-pipe/（src-overlay 全部补丁 + build.ps1 +
+     NOTES.md 逐文件说明），按 build.ps1 可重建等价二进制；产物哈希见 SHA256SUMS。
+   - 修改声明（GPLv3 §5(a)）：API 监听由 TCP 改为 Windows 命名管道，新增
+     --api.pipe；未指定管道时上游行为逐字不变。USB/IP 因已签名驱动只认 TCP，
+     仍是 127.0.0.1 的随机端口。
+
+3. AGPL §13（Remote Network Interaction）义务。
+   Hrafnspan 自身以 AGPL-3.0-or-later 发布，通过网络提供服务时，用户有权
+   获取其对应源码（见仓库根目录与 docs/LICENSING.md 的说明）。VIIPER 是独立
+   GPL 程序，其源码与我们的补丁随发行包和本目录文档一并给出；我们不因它而
+   改变 Hrafnspan 的许可。
+
+4. usbip-win2 的 BSD-2 署名义务。
+   随包分发 USBip-0.9.8.1-x64.exe（或其安装后的文件）时，必须保留上述版权
+   声明、条件与免责声明（LICENSE-USBIP 全文）。二进制再分发时也要在文档或
+   安装界面中复述该声明——本文件即该复述。
+
+5. 我们不伪造 VID/PID，也不规避反作弊。
+   虚拟设备的 VID/PID 由 VIIPER 决定（0.9.0 实测：键盘 0x2e8a:0x0010、
+   鼠标 0x2e8a:0x0011），代码里只记录、不修改，见 crates/hrafnspan-hid/src/lib.rs。

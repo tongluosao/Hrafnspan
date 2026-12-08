@@ -1,0 +1,44 @@
+[package]
+name = "hrafnspan-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android/iOS 控制端的原生核心：连接、收帧（H.264 透传）、输入回传"
+
+[lib]
+# cdylib 给移动端 App 用（JNI 通过 C ABI 调用），rlib 让 workspace 里的测试直接引用。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hrafnspan-client = { workspace = true }
+# 安装级稳定标识（打洞 dev）：放在 App 私有目录里，与 identity.json 同层。
+hrafnspan-common = { workspace = true }
+hrafnspan-punch = { workspace = true }
+# 中继与打洞：手机与电脑常不在同一网段，直连打不通时经中继配对再打洞改走直连。
+hrafnspan-relay = { workspace = true }
+hrafnspan-codec = { workspace = true }
+# Opus 解码（libopus，BSD-3）也放在 Rust 里：Android 的 MediaCodec 要求 csd-0 带 OpusHead，
+# 而协议只传采样率/声道；在 Rust 里解可以直接对接 hrafnspan-audio 的既有解码器。
+hrafnspan-audio = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-quic = { workspace = true }
+# 被控端模式要自己监听 TCP 并收发协议消息：这两样在桌面被控端里已经实现，
+# 直接复用同一个 crate，不在 mobile 里另写一份分片/握手逻辑。
+hrafnspan-transport = { workspace = true }
+hrafnspan-auth = { workspace = true }
+# 局域网发现（UDP 广播信标）：安卓端「发现设备」直接复用桌面端同一份实现。
+hrafnspan-discovery = { workspace = true }
+# 连接码（指纹 + 候选地址 + 时间窗 + nonce）：编解码与重放缓存都在这个 crate 里，
+# 手机端只负责输入框、候选排序与拨号。
+hrafnspan-linkcode = { workspace = true }
+hrafnspan-signal = { workspace = true }
+# 录制：收下的 H.264 写裸流 + 索引，停止时导出 MP4（与桌面端同一份实现）。
+hrafnspan-record = { workspace = true }
+tokio = { version = "1", features = ["rt", "time", "sync", "net"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# 只有 Android 才需要 JNI 绑定；桌面目标用 C ABI 直接调，方便写集成测试。
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

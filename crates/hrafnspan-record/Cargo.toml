@@ -1,0 +1,27 @@
+[package]
+name = "hrafnspan-record"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hrafnspan-proto = { path = "../hrafnspan-proto" }
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# 单测里用真实的 libopus 编一段 3 秒正弦：证明 Opus-in-MP4 搬的是真包，
+# 而不是一袋随便的字节（dOps 的 pre-skip/采样率只有在真解码时才看得出错）。
+hrafnspan-audio = { path = "../hrafnspan-audio" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
+] }

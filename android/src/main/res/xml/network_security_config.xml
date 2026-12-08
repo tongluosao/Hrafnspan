@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  账号模式默认连本机 wrangler dev（http://127.0.0.1:8799），但明文只放行回环与模拟器宿主：
+  orm_session 是 Bearer 凭证，走公网明文等于把登录态交给同网段任何人。
+  这份白名单必须与 AccountApi.CLEARTEXT_HOSTS 保持一致（改一处要改另一处）。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

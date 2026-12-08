@@ -1,0 +1,17 @@
+[package]
+name = "hrafnspan-linkcode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "连接码的组装与解析：本机候选地址 + 设备指纹 + 有效期"
+
+[dependencies]
+hrafnspan-proto = { workspace = true }
+hrafnspan-auth = { workspace = true }
+hrafnspan-discovery = { workspace = true }
+thiserror = { workspace = true }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+tracing = { workspace = true }

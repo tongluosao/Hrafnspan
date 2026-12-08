@@ -1,0 +1,30 @@
+[package]
+name = "hrafnspan-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+hrafnspan-capture = { workspace = true }
+hrafnspan-proto = { workspace = true }
+
+# 硬编解码（Media Foundation / NVENC）只有 Windows 版；移动端的解码在 MediaCodec 里，
+# 这里只需要 raw 与透传，所以把这套绑定限定在 Windows 目标上。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_LibraryLoader",
+    # 异步 NVENC 要一个完成事件（CreateEventW 在 Threading 里，它又被 Security 门控）。
+    "Win32_Security",
+    "Win32_System_Threading",
+] }

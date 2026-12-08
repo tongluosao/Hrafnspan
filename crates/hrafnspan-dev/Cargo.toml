@@ -1,0 +1,40 @@
+[package]
+name = "hrafnspan-dev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+tracing = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+hrafnspan-common = { workspace = true }
+hrafnspan-proto = { workspace = true }
+hrafnspan-capture = { workspace = true }
+hrafnspan-codec = { workspace = true }
+hrafnspan-record = { workspace = true }
+hrafnspan-transport = { workspace = true }
+hrafnspan-input = { workspace = true }
+# 回放抽帧复用控制端的 BMP 导出，避免两处各写一份格式实现。
+hrafnspan-client = { workspace = true }
+# 剪贴板图片探针要把图真的放进系统剪贴板，走的是产品同一条路径。
+hrafnspan-clipboard = { path = "../hrafnspan-clipboard" }
+# 更新检查的签名/摘要逻辑在产品 crate 里，dev 只做发布工具与冒烟入口。
+hrafnspan-update = { workspace = true }
+# 虚拟显示器诊断：与产品侧共用同一套探测/添加/保活实现。
+hrafnspan-vdd = { workspace = true }
+hrafnspan-punch = { workspace = true }
+# mDNS 自检：和产品侧共用同一套注册/浏览实现。
+hrafnspan-discovery = { workspace = true }
+# 一键体检要报告“有没有可用的音频端点”，用的是产品同一套 WASAPI 采集源。
+hrafnspan-audio = { workspace = true }
+
+# 长跑压测要读子进程的常驻内存；只有 Windows 有 GetProcessMemoryInfo。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

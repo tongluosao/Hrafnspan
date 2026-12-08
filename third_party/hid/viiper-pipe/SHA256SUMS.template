@@ -1,0 +1,6 @@
+# 模板：本文件只是格式说明，仓库里**不含**真实哈希。
+# build.ps1 会在 -OutDir 里生成真正的 SHA256SUMS（一行一条，两空格分隔）。
+# 发布时把它与 viiper.exe、上游源码 + src-overlay 一起附上。
+#
+# 格式（sha256sum 兼容）：
+# <64 位十六进制小写>  viiper.exe

@@ -1,0 +1,19 @@
+[package]
+name = "hrafnspan-signal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "账号模式的信令客户端：登录、设备、会合（HTTP）与设备长连接（WebSocket）"
+
+[dependencies]
+hrafnspan-discovery = { workspace = true }
+# presence 签名复用长期身份密钥（DeviceIdentity/ClientIdentity），不自己造密钥材料。
+hrafnspan-auth = { workspace = true }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+base64 = "0.22"
+sha2 = "0.10"
+tungstenite = { version = "0.24", features = ["handshake", "rustls-tls-webpki-roots"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,89 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hrafnspan-common",
+    "crates/hrafnspan-proto",
+    "crates/hrafnspan-capture",
+    "crates/hrafnspan-codec",
+    "crates/hrafnspan-transport",
+    "crates/hrafnspan-input",
+    "crates/hrafnspan-agent",
+    "crates/hrafnspan-viewer",
+    "crates/hrafnspan-client",
+    "crates/hrafnspan-auth",
+    "crates/hrafnspan-auth-server",
+    "crates/hrafnspan-clipboard",
+    "crates/hrafnspan-tls",
+    "crates/hrafnspan-quic",
+    "crates/hrafnspan-files",
+    "crates/hrafnspan-record",
+    "crates/hrafnspan-relay",
+    "crates/hrafnspan-audio",
+    "crates/hrafnspan-punch",
+    "crates/hrafnspan-discovery",
+    "crates/hrafnspan-dev",
+    "crates/hrafnspan-service",
+    "crates/hrafnspan-setup",
+    "crates/hrafnspan-update",
+    "crates/hrafnspan-upnp",
+    "crates/hrafnspan-vdd",
+    "crates/hrafnspan-mobile",
+    "crates/hrafnspan-linkcode",
+    "crates/hrafnspan-signal",
+    "crates/hrafnspan-elevate",
+    "crates/hrafnspan-hid",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+hrafnspan-common = { path = "crates/hrafnspan-common" }
+hrafnspan-proto = { path = "crates/hrafnspan-proto" }
+hrafnspan-capture = { path = "crates/hrafnspan-capture" }
+hrafnspan-codec = { path = "crates/hrafnspan-codec" }
+hrafnspan-transport = { path = "crates/hrafnspan-transport" }
+hrafnspan-input = { path = "crates/hrafnspan-input" }
+hrafnspan-client = { path = "crates/hrafnspan-client" }
+hrafnspan-auth = { path = "crates/hrafnspan-auth" }
+hrafnspan-auth-server = { path = "crates/hrafnspan-auth-server" }
+hrafnspan-clipboard = { path = "crates/hrafnspan-clipboard" }
+hrafnspan-tls = { path = "crates/hrafnspan-tls" }
+hrafnspan-quic = { path = "crates/hrafnspan-quic" }
+hrafnspan-files = { path = "crates/hrafnspan-files" }
+hrafnspan-record = { path = "crates/hrafnspan-record" }
+hrafnspan-audio = { path = "crates/hrafnspan-audio" }
+hrafnspan-relay = { path = "crates/hrafnspan-relay" }
+hrafnspan-punch = { path = "crates/hrafnspan-punch" }
+hrafnspan-discovery = { path = "crates/hrafnspan-discovery" }
+hrafnspan-service = { path = "crates/hrafnspan-service" }
+hrafnspan-update = { path = "crates/hrafnspan-update" }
+hrafnspan-upnp = { path = "crates/hrafnspan-upnp" }
+hrafnspan-vdd = { path = "crates/hrafnspan-vdd" }
+hrafnspan-linkcode = { path = "crates/hrafnspan-linkcode" }
+hrafnspan-signal = { path = "crates/hrafnspan-signal" }
+hrafnspan-elevate = { path = "crates/hrafnspan-elevate" }
+hrafnspan-hid = { path = "crates/hrafnspan-hid" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+bytes = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

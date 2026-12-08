@@ -1,0 +1,14 @@
+[package]
+name = "hrafnspan-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+bytes = { workspace = true }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros", "sync"] }
+hrafnspan-proto = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

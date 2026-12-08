@@ -1,0 +1,14 @@
+hrafnspan-upnp
+Copyright (C) Hrafnspan contributors
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+本 crate 的「发现网关 → 建映射 → 续租 → 撤销」流程移植自上游项目
+（LGPL-3.0-or-later）；实现已重写为对 igd-next / natpmp 的薄封装，不含上游
+原始代码文本。上游实现仅作行为与参数选择的参考。
+
+第三方依赖（详见根目录 Cargo.lock）：
+  igd-next  MIT     SSDP 发现、IGD 描述解析、SOAP 动作
+  natpmp    MIT     NAT-PMP 客户端
+  tokio     MIT     内部单线程 runtime（对外仍是同步 API）
+
+本 crate 整体以 AGPL-3.0-or-later 发布。

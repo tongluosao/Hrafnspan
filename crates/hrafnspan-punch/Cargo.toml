@@ -1,0 +1,15 @@
+[package]
+name = "hrafnspan-punch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# 枚举本机网卡（「仅使用物理网络设备」要挑一块物理网卡绑定）。
+# 与 hrafnspan-discovery 用同一版本，锁文件里已有，不引入新的传递依赖。
+if-addrs = "0.15.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

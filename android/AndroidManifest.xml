@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:versionCode="43"
+    android:versionName="0.1.0">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 会话前台服务：切后台/熄屏后不被回收；通知需要用户授权（API 33+）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 屏幕采集（M5 实验）：Android 14+ 要求前台服务带 mediaProjection 类型并声明此权限。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 麦克风上行（手机 → 被控端）：点工具条「麦克风」时才申请，不默认录音。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 扫码连接：只在打开扫码页时申请运行时权限，入口页/会话页不碰相机。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 「从被控端下载」的文件要落进系统「下载」：Android 10+ 走 MediaStore 不需要权限，
+         只有 API 28 及以下写公共目录才要这条，所以限死在 maxSdkVersion=28。 -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <!-- 相机是可选能力：没有摄像头的设备仍可安装，用手填地址/连接码。 -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.flash"
+        android:required="false" />
+
+    <application
+        android:label="Hrafnspan"
+        android:icon="@mipmap/ic_hrafnspan"
+        android:hardwareAccelerated="true"
+        android:networkSecurityConfig="@xml/network_security_config">
+
+        <!-- 入口页：Compose 写的连接表单（地址/帧率/码率/TLS/最近连接）。
+             会话页才需要零拷贝，入口页没有性能负担。 -->
+        <activity
+            android:name="com.hrafnspan.mobile.HomeActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 会话页：一个 Surface（硬解直出）+ 顶部工具条与底部状态行。
+             保持 exported，方便 adb/冒烟脚本直接带参数拉起；参数缺失时用默认值。 -->
+        <activity
+            android:name="com.hrafnspan.mobile.MainActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustNothing"
+            android:screenOrientation="landscape" />
+
+        <!-- 离线解码自检页：不联网，只把一段 Annex-B 码流喂给 MediaCodec 数解出多少帧。
+             保持 exported，方便 adb 带 file 参数直接拉起做无人值守取证。 -->
+        <activity
+            android:name="com.hrafnspan.mobile.CodecSelfTestActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- 屏幕共享实验页：请求 MediaProjection 授权，交给前台服务采集编码。 -->
+        <activity
+            android:name="com.hrafnspan.mobile.ScreenCaptureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- 被控端实验页：让电脑连上来看本机屏幕 + 注入鼠标。
+             configChanges 里带 orientation/screenSize：转屏由页面自己重排，
+             不要重建 Activity（重建会重新弹录屏授权）。 -->
+        <activity
+            android:name="com.hrafnspan.mobile.HostActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- 扫码页：CameraX 预览 + zxing，扫描旧版连接码或含配对凭据的连接二维码。
+             保持 exported，方便 adb 或冒烟脚本用 qrFile 参数直接喂一张图（无人值守验证）。 -->
+        <activity
+            android:name="com.hrafnspan.mobile.QrScanActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- specialUse：远程桌面会话不属于媒体播放/定位/通话任何一类，
+             用 specialUse 并在系统设置里说明用途，比硬套 dataSync 更诚实。 -->
+        <service
+            android:name="com.hrafnspan.mobile.SessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="remote desktop session keep-alive" />
+        </service>
+
+        <!-- 屏幕采集前台服务：Android 10+ 的 MediaProjection 必须有带类型的前台服务，
+             通知里的「停止」是用户的兜底出口。 -->
+        <service
+            android:name="com.hrafnspan.mobile.ScreenCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <!-- 被控端前台服务：同一个 MediaProjection，但出的是网络流，
+             并且把对端的鼠标注入回本机。 -->
+        <service
+            android:name="com.hrafnspan.mobile.HostService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <!-- 输入注入的无障碍服务：必须由用户手动在系统设置里打开，
+             拿不到就是「能看不能点」，页面会写明原因。 -->
+        <service
+            android:name="com.hrafnspan.mobile.RemoteInputService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/remote_input_service" />
+        </service>
+
+        <!-- 日志包分享：只有 cache/log-exports 这一条路径可被外部读，
+             URIs 由 ACTION_SEND 临时授权，provider 本身不导出。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
