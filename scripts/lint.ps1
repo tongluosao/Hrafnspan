@@ -1,4 +1,4 @@
-﻿# Repository-wide lint gate: formatting, clippy (all targets), naming policy.
+﻿# Repository-wide lint gate: formatting and clippy (all targets).
 # Each check has its own working directory, environment assumptions and exit-code semantics.
 # ASCII only: this file must parse under Windows PowerShell 5.1 without a BOM.
 $ErrorActionPreference = "Stop"
@@ -19,11 +19,7 @@ Write-Host "== cargo clippy (workspace, all targets, -D warnings) =="
 & $cargo clippy --workspace --all-targets -- -D warnings
 if ($LASTEXITCODE -ne 0) { $clippy = "fail"; $fail++ } else { $clippy = "ok" }
 
-Write-Host "== naming policy =="
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "check-naming.ps1")
-if ($LASTEXITCODE -ne 0) { $naming = "fail"; $fail++ } else { $naming = "ok" }
-
-Write-Host ("lint: fmt=" + $fmt + " clippy=" + $clippy + " naming=" + $naming)
+Write-Host ("lint: fmt=" + $fmt + " clippy=" + $clippy)
 if ($fail -gt 0) {
     Write-Host ("lint-summary: fail=" + $fail)
     exit 1

@@ -14,12 +14,6 @@ if ($env:CARGO_HOME) {
     }
 }
 
-# 命名政策扫描用的禁用词表刻意放在仓库之外（仓库内不得出现这些词），由使用方设置；
-# 未设置时 check-naming.ps1 会跳过禁用词扫描，只做脚本编码检查。
-if (-not $env:HRAFNSPAN_DENYLIST) {
-    Write-Host 'HRAFNSPAN_DENYLIST 未设置，命名检查将跳过禁用词扫描' -ForegroundColor Yellow
-}
-
 if (-not $env:HRAFNSPAN_LOG)     { $env:HRAFNSPAN_LOG = 'info' }
 if (-not $env:RUST_BACKTRACE)     { $env:RUST_BACKTRACE = '1' }
 

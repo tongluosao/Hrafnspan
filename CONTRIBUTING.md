@@ -28,12 +28,11 @@
 | `JAVA_HOME` | JDK 17 及以上 | 构建 Android |
 | `GRADLE_HOME` | 含 `bin\gradle.bat` 的目录（也可把 gradle 放进 PATH） | 构建 Android |
 | `INNO_SETUP` | `ISCC.exe` 所在目录或完整路径（也可装进 PATH） | 打 Windows 安装包 |
-| `HRAFNSPAN_DENYLIST` | 禁用词表文件；刻意放在仓库之外 | 命名检查 |
 
 ## 提交前自检
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\lint.ps1   # 格式 + clippy + 命名检查
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\lint.ps1   # 格式 + clippy
 . .\scripts\smoke.ps1                                                # 构建 + 测试 + 自检
 ```
 

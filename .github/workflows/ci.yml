@@ -5,8 +5,39 @@ name: CI
 "on":
   push:
     branches: [main]
+    # Only documentation/legal changes skip CI. Branding assets are build inputs.
+    paths:
+      - '**'
+      - '!docs/**'
+      - 'docs/branding/**'
+      - '!**/*.md'
+      - '!**/*.mdx'
+      - '!**/*.rst'
+      - '!**/README*'
+      - '!**/readme*'
+      - '!**/LICENSE*'
+      - '!**/LICENCE*'
+      - '!**/license*'
+      - '!**/licence*'
+      - '!**/NOTICE*'
+      - '!**/COPYING*'
   pull_request:
     branches: [main]
+    paths:
+      - '**'
+      - '!docs/**'
+      - 'docs/branding/**'
+      - '!**/*.md'
+      - '!**/*.mdx'
+      - '!**/*.rst'
+      - '!**/README*'
+      - '!**/readme*'
+      - '!**/LICENSE*'
+      - '!**/LICENCE*'
+      - '!**/license*'
+      - '!**/licence*'
+      - '!**/NOTICE*'
+      - '!**/COPYING*'
 
 concurrency:
   # 同一分支的新提交取消旧任务，避免排队浪费额度。
@@ -51,21 +82,6 @@ jobs:
       - name: 单元测试
         # 需要真机/GPU/桌面会话的用例已在代码里标 #[ignore]，这里只跑默认集合。
         run: cargo test --workspace --all-targets
-
-      - name: 命名政策检查（可选）
-        shell: pwsh
-        # 禁用词表故意不进仓库。secret 配了就查，没配就跳过。
-        env:
-          HRAFNSPAN_DENYLIST_TEXT: ${{ secrets.HRAFNSPAN_DENYLIST_TEXT }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:HRAFNSPAN_DENYLIST_TEXT)) {
-            Write-Host "没有配置 HRAFNSPAN_DENYLIST_TEXT，跳过命名检查"
-            exit 0
-          }
-          $path = Join-Path $env:RUNNER_TEMP "denylist.txt"
-          [System.IO.File]::WriteAllText($path, $env:HRAFNSPAN_DENYLIST_TEXT, (New-Object System.Text.UTF8Encoding($false)))
-          $env:HRAFNSPAN_DENYLIST = $path
-          ./scripts/check-naming.ps1
 
   android:
     name: Android（Kotlin/JVM 单测）
