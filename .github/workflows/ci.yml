@@ -70,6 +70,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "."
+          shared-key: windows-ci
+          cache-workspace-crates: true
+          cache-on-failure: true
 
       - name: 格式检查
         run: cargo fmt --all -- --check
@@ -77,11 +80,11 @@ jobs:
       - name: Clippy（全工作区、全 target，warnings 即错误）
         # 与 scripts/lint.ps1 的口径一致；hrafnspan-mobile 在 host 上也能 check，
         # 不要为了省几十秒把它排除，否则 CI 与本地门禁会分叉。
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --profile ci --workspace --all-targets --locked -- -D warnings
 
       - name: 单元测试
         # 需要真机/GPU/桌面会话的用例已在代码里标 #[ignore]，这里只跑默认集合。
-        run: cargo test --workspace --all-targets
+        run: cargo test --profile ci --workspace --all-targets --locked
 
   android:
     name: Android（Kotlin/JVM 单测）

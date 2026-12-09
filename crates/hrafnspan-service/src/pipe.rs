@@ -364,7 +364,12 @@ mod windows_pipe {
                 "the pipe must not grant Everyone access"
             );
             let owner = crate::session::current_user_sid().unwrap();
-            assert!(sddl.contains(&owner) || owner == "S-1-5-18");
+            assert!(sddl.split('(').skip(1).any(|ace| {
+                ace.trim_end_matches(')')
+                    .rsplit(';')
+                    .next()
+                    .is_some_and(|sid| crate::private_data::same_sid(sid, &owner))
+            }));
         }
     }
 }

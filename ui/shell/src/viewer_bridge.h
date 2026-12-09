@@ -277,6 +277,8 @@ public slots:
     // 重读 trust 清单（首页「已信任设备」用；连上之后清单会变，QML 打开页面时刷一次）。
     Q_INVOKABLE void refreshTrust();
     Q_INVOKABLE void stop();
+    Q_INVOKABLE void disconnectSession();
+    Q_INVOKABLE void reconnectSession(const QString &codec = QString());
 
     // 会话中的控制命令统一走控制端 stdin（每行一条 JSON）：管道随进程生命周期关闭，也没有防火墙/鉴权问题。
     Q_INVOKABLE void setBitrate(int kbps);
@@ -455,6 +457,11 @@ private:
     QProcess m_proc;
     std::unique_ptr<QTemporaryDir> m_offlineDir;
     QString m_offlineReturn;
+    QString m_sessionAddress;
+    QString m_sessionLinkCode;
+    QString m_sessionPairCode;
+    QString m_sessionAccountTarget;
+    bool m_sessionSuspended = false;
     QString m_windowsSessionsJson = QStringLiteral("[]");
     quint32 m_windowsSessionRequest = 0;
     bool m_sessionBroker = false;

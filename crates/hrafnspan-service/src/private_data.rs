@@ -66,11 +66,32 @@ fn descriptor(path: &Path) -> Result<String> {
     Ok(text?)
 }
 
+pub(crate) fn same_sid(left: &str, right: &str) -> bool {
+    use windows::Win32::Security::{Authorization::ConvertStringSidToSidW, EqualSid, PSID};
+    let mut sids = [PSID::default(); 2];
+    let mut valid = true;
+    for (text, sid) in [left, right].into_iter().zip(sids.iter_mut()) {
+        let text = wide(std::ffi::OsStr::new(text));
+        // SAFETY: each converted SID is LocalAlloc-owned and freed below.
+        if unsafe { ConvertStringSidToSidW(PCWSTR(text.as_ptr()), sid) }.is_err() {
+            valid = false;
+            break;
+        }
+    }
+    let equal = valid && unsafe { EqualSid(sids[0], sids[1]) }.is_ok();
+    for sid in sids {
+        if !sid.0.is_null() {
+            let _ = unsafe { LocalFree(Some(HLOCAL(sid.0))) };
+        }
+    }
+    equal
+}
+
 fn private_descriptor(text: &str, owner: &str, root: bool) -> bool {
     let Some((owner_part, acl)) = text.split_once("D:") else {
         return false;
     };
-    let allowed = |sid: &str| sid == "SY" || sid == "BA" || sid == owner;
+    let allowed = |sid: &str| same_sid(sid, "SY") || same_sid(sid, "BA") || same_sid(sid, owner);
     let Some(owner_sid) = owner_part.strip_prefix("O:") else {
         return false;
     };
@@ -169,6 +190,18 @@ mod tests {
         assert!(!private_descriptor("O:SYD:(A;;FA;;;SY)", owner, true));
         assert!(!private_descriptor("O:SYD:PNO_ACCESS_CONTROL", owner, true));
     }
+    #[test]
+    fn sddl_aliases_match_numeric_sids_without_allowing_other_trustees() {
+        assert!(same_sid("SY", "S-1-5-18"));
+        assert!(same_sid("BA", "S-1-5-32-544"));
+        assert!(!same_sid("AU", "S-1-5-18"));
+        assert!(!same_sid("invalid", "invalid"));
+        let owner = "S-1-5-18";
+        assert!(private_descriptor("O:SYD:P(A;OICI;FA;;;SY)", owner, true));
+        assert!(!private_descriptor("O:SYD:P(A;OICI;FA;;;AU)", owner, true));
+        assert!(!private_descriptor("O:SYD:P(A;OICI;FA;;;WD)", owner, true));
+    }
+
     #[test]
     fn creation_is_private_children_inherit_and_existing_broad_directory_is_rejected() {
         let parent = std::env::temp_dir().join(format!(

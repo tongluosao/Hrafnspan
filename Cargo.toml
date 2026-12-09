@@ -87,3 +87,23 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Fast CI checks/tests; production release optimizations stay unchanged.
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 0
+
+# Password derivation must remain fast enough for real handshake deadlines.
+[profile.ci.package.hrafnspan-auth]
+opt-level = 3
+
+[profile.ci.package.argon2]
+opt-level = 3
+
+[profile.ci.package.blake2]
+opt-level = 3

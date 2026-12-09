@@ -1118,25 +1118,47 @@ fn reconnect_give_up(attempts: u32, max_attempts: u32) -> bool {
 /// 没有这段，控制端一旦连不上（被控端没开、指纹变了），外壳点「停止」不会有任何反应。
 async fn wait_or_stop(
     commands: &mut Option<tokio::sync::mpsc::UnboundedReceiver<control::Command>>,
-    delay_ms: u64,
+    delay_ms: Option<u64>,
+    cfg: &mut ClientConfig,
 ) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+    let deadline = delay_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
+        let wait = async {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let Some(rx) = commands.as_mut() else {
-            tokio::time::sleep(remaining).await;
+            if deadline.is_none() {
+                return true;
+            }
+            wait.await;
             return false;
         };
         let mut closed = false;
         tokio::select! {
-            _ = tokio::time::sleep(remaining) => return false,
+            _ = wait => return false,
             got = rx.recv() => match got {
                 Some(control::Command::Stop) => {
                     info!(event = "control_command", command = "Stop", "断线等待期间收到停止命令");
                     return true;
+                }
+                Some(control::Command::SetFps { fps }) => {
+                    cfg.fps = fps.clamp(hrafnspan_proto::MIN_FPS, hrafnspan_proto::MAX_FPS);
+                }
+                Some(control::Command::SetBitrate { kbps }) => {
+                    cfg.max_kbps = kbps.clamp(hrafnspan_proto::MIN_BITRATE_KBPS, hrafnspan_proto::MAX_BITRATE_KBPS);
+                }
+                Some(control::Command::Reconnect { codec }) => {
+                    match codec.as_deref().map(parse_codec).transpose() {
+                        Ok(codec) => {
+                            if let Some(codec) = codec { cfg.codec = codec; }
+                            return false;
+                        }
+                        Err(error) => warn!(%error, "忽略无效的重连编码"),
+                    }
                 }
                 Some(other) => debug!(command = ?other, "断线期间忽略会话命令"),
                 None => closed = true,
@@ -1144,7 +1166,7 @@ async fn wait_or_stop(
         }
         if closed {
             *commands = None;
-            return false;
+            return deadline.is_none();
         }
     }
 }
@@ -1208,7 +1230,59 @@ enum SessionEnd {
     Lost(anyhow::Error),
     /// 被控端主动踢掉本次会话：不是网络问题，重连只会再被踢一次。
     Kicked(u32),
+    Restart(Option<CodecId>),
+    Suspended,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum RestartAction {
+    Connect,
+    Suspend,
+    Stop,
+}
+
+// Let the previous media pipeline release its host slot and fold queued codec
+// changes into a single connection using the most recent quality settings.
+async fn settle_restart(
+    commands: &mut Option<tokio::sync::mpsc::UnboundedReceiver<control::Command>>,
+    cfg: &mut ClientConfig,
+    deferred: &mut std::collections::VecDeque<control::Command>,
+) -> RestartAction {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+    loop {
+        let Some(rx) = commands.as_mut() else {
+            tokio::time::sleep_until(deadline).await;
+            return RestartAction::Connect;
+        };
+        let command = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return RestartAction::Connect,
+            command = rx.recv() => command,
+        };
+        match command {
+            Some(control::Command::Stop) => return RestartAction::Stop,
+            Some(control::Command::Disconnect) => return RestartAction::Suspend,
+            Some(control::Command::SetFps { fps }) => {
+                cfg.fps = fps.clamp(hrafnspan_proto::MIN_FPS, hrafnspan_proto::MAX_FPS);
+            }
+            Some(control::Command::SetBitrate { kbps }) => {
+                cfg.max_kbps = kbps.clamp(
+                    hrafnspan_proto::MIN_BITRATE_KBPS,
+                    hrafnspan_proto::MAX_BITRATE_KBPS,
+                );
+            }
+            Some(control::Command::Reconnect { codec }) => {
+                match codec.as_deref().map(parse_codec).transpose() {
+                    Ok(Some(codec)) => cfg.codec = codec,
+                    Ok(None) => {}
+                    Err(error) => warn!(%error, "忽略无效的重连编码"),
+                }
+            }
+            Some(control::Command::Input { .. } | control::Command::Text { .. }) => {}
+            Some(other) => deferred.push_back(other),
+            None => return RestartAction::Stop,
+        }
+    }
+}
+
 /// stdout 二进制通道：给 Qt 外壳用的最小协议。
 ///
 /// 帧格式：4 字节大端长度 + 1 字节类型 + 载荷。
@@ -1228,27 +1302,48 @@ mod control {
     #[serde(tag = "cmd", rename_all = "snake_case")]
     pub enum Command {
         /// Select a new adaptive bitrate ceiling (kbps), retained across reconnections.
-        SetBitrate { kbps: u32 },
+        SetBitrate {
+            kbps: u32,
+        },
         /// 回放时拖动进度：跳到 `ms` 毫秒（会退到它之前最近的关键帧，H.264 不能从 P 帧起播）。
-        Seek { ms: u64 },
+        Seek {
+            ms: u64,
+        },
         /// 回放暂停/继续。暂停时画面停住，但命令通道照常收。
-        Pause { on: bool },
+        Pause {
+            on: bool,
+        },
         /// 回放单步：delta 为 +1 下一帧、-1 上一帧，会顺带进入暂停。
-        Step { delta: i32 },
+        Step {
+            delta: i32,
+        },
         /// 手动设定采集帧率（1..=120）。改的是节奏，不重建采集器/编码器。
-        SetFps { fps: u8 },
+        SetFps {
+            fps: u8,
+        },
         /// 立刻要一个关键帧（"刷新画面"）。
         Keyframe,
+        /// Rebuild the media session while retaining its route and QUIC endpoint.
+        Reconnect {
+            codec: Option<String>,
+        },
+        Disconnect,
         /// 发一个文件给被控端。
-        SendFile { path: String },
+        SendFile {
+            path: String,
+        },
         /// 递归发一个目录（保留相对目录结构，跳过符号链接）。
-        SendTree { path: String },
+        SendTree {
+            path: String,
+        },
         /// 取消当前文件传输：清空待发队列，并给当前项报一条 file_done ok=false。
         ///
         /// 协议只有接收端取消帧（FileCancel 由接收方发），发送端没有对应的取消消息，所以只能停掉后续块。
         CancelTransfer,
         /// 切换被控端采集的显示器。
-        SetOutput { index: u32 },
+        SetOutput {
+            index: u32,
+        },
         /// 请求被控端重发每块显示器的真实模式表：那张表会随模式切换变化，不能只在会话开始时取一次。
         DisplayModes,
         Manage {
@@ -1264,15 +1359,23 @@ mod control {
             follow_controller: bool,
         },
         /// 外壳送来的键鼠事件（坐标已经是画面像素坐标）。
-        Input { event: InputPayload },
+        Input {
+            event: InputPayload,
+        },
         /// 外壳送来的文本（IME 上屏、粘贴、emoji）。
-        Text { text: String },
+        Text {
+            text: String,
+        },
         /// 调整本地播放音量（0..=100）。只影响本端听到的声音。
-        Volume { level: u8 },
+        Volume {
+            level: u8,
+        },
         /// 开始录制本次会话（外壳点「录制」）。路径可选，不给就落在默认录制目录。
         ///
         /// 中途开始录是产品需求：用户通常是「看到问题出现了」才想录，而不是连上之前就开好录制。
-        RecordStart { path: Option<String> },
+        RecordStart {
+            path: Option<String>,
+        },
         /// 停止录制并收尾（写索引、导出 MP4）。收尾是同步的，见 finalize_recording。
         RecordStop,
         /// 结束本次会话（外壳点"断开"）。
@@ -2813,6 +2916,7 @@ async fn run_session(
     tally: &mut SessionTally,
     clipboard: &ClipboardSlot,
     commands: &mut Option<tokio::sync::mpsc::UnboundedReceiver<control::Command>>,
+    deferred: &mut std::collections::VecDeque<control::Command>,
     recording: Recording,
     segments: &mut segments::Segments,
 ) -> SessionEnd {
@@ -3805,7 +3909,11 @@ async fn run_session(
 
         // 事件之间的空档：处理外壳送来的控制命令。
         if let Some(rx) = commands.as_mut() {
-            while let Ok(cmd) = rx.try_recv() {
+            while let Ok(cmd) = deferred
+                .pop_front()
+                .map(Ok)
+                .unwrap_or_else(|| rx.try_recv())
+            {
                 if !matches!(
                     &cmd,
                     control::Command::Input { .. } | control::Command::Text { .. }
@@ -4006,6 +4114,13 @@ async fn run_session(
                             info!(event = "record_stopped", "已停止录制");
                         } else {
                             warn!("没有正在进行的录制，忽略停止录制命令");
+                        }
+                    }
+                    control::Command::Disconnect => return SessionEnd::Suspended,
+                    control::Command::Reconnect { codec } => {
+                        match codec.as_deref().map(parse_codec).transpose() {
+                            Ok(codec) => return SessionEnd::Restart(codec),
+                            Err(error) => warn!(%error, "忽略无效的重连编码"),
                         }
                     }
                     control::Command::Stop => {
@@ -6183,6 +6298,8 @@ async fn main() -> Result<()> {
         None
     };
 
+    let mut deferred_commands = std::collections::VecDeque::new();
+
     // 解码器接续插槽：断线重连时如果尺寸没变，就接着用上一段的解码器。
     // 插槽建在循环外，生命周期跨所有重连。
     let decoder_slot = hrafnspan_client::DecoderSlot::new();
@@ -6236,6 +6353,8 @@ async fn main() -> Result<()> {
     }
 
     loop {
+        args.fps = cfg.fps;
+        args.max_kbps = cfg.max_kbps;
         // 连接一开始就报"打算走哪条"：外壳不必等到连上才知道在等哪条路。
         let intent = planned_route(&args, account.is_some(), turn_configured);
         info!(
@@ -6686,6 +6805,7 @@ async fn main() -> Result<()> {
                             &mut tally,
                             &clipboard,
                             &mut commands,
+                            &mut deferred_commands,
                             Recording {
                                 opts: record,
                                 base: session_record_path.clone(),
@@ -6766,6 +6886,30 @@ async fn main() -> Result<()> {
                     ipc::status(&report.to_string());
                 }
                 match end {
+                    SessionEnd::Suspended => {
+                        if wait_or_stop(&mut commands, None, &mut cfg).await {
+                            break;
+                        }
+                        attempt = 0;
+                        continue;
+                    }
+                    SessionEnd::Restart(codec) => {
+                        if let Some(codec) = codec {
+                            cfg.codec = codec;
+                        }
+                        match settle_restart(&mut commands, &mut cfg, &mut deferred_commands).await
+                        {
+                            RestartAction::Stop => break,
+                            RestartAction::Suspend => {
+                                if wait_or_stop(&mut commands, None, &mut cfg).await {
+                                    break;
+                                }
+                            }
+                            RestartAction::Connect => {}
+                        }
+                        attempt = 0;
+                        continue;
+                    }
                     SessionEnd::Done => break,
                     SessionEnd::Lost(e) => warn!(error = %e, "连接中断"),
                     SessionEnd::Kicked(after) => {
@@ -6859,7 +7003,7 @@ async fn main() -> Result<()> {
             break;
         }
         info!(delay_ms = delay, attempt, "准备重连");
-        if wait_or_stop(&mut commands, delay).await {
+        if wait_or_stop(&mut commands, Some(delay), &mut cfg).await {
             break;
         }
     }
@@ -6970,6 +7114,133 @@ mod tests {
 
     /// 外壳按 `{"cmd": ...}` 下发命令；未知命令只记日志、不报错，
     /// 所以字段名或命令名一旦写错就是**静默失效**。这条契约必须用测试钉住。
+    #[tokio::test]
+    async fn restart_coalesces_codec_changes_and_latest_quality() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut commands = Some(rx);
+        let mut cfg = ClientConfig::default();
+        for codec in ["hevc", "h264", "hevc"] {
+            tx.send(control::Command::Reconnect {
+                codec: Some(codec.into()),
+            })
+            .unwrap();
+        }
+        tx.send(control::Command::SetBitrate { kbps: 2500 })
+            .unwrap();
+        tx.send(control::Command::SetFps { fps: 24 }).unwrap();
+        let mut deferred = std::collections::VecDeque::new();
+        tx.send(control::Command::DisplayModes).unwrap();
+        tx.send(control::Command::Volume { level: 50 }).unwrap();
+        assert_eq!(
+            settle_restart(&mut commands, &mut cfg, &mut deferred).await,
+            RestartAction::Connect
+        );
+        assert_eq!(cfg.codec, CodecId::H265AnnexB);
+        assert_eq!(cfg.max_kbps, 2500);
+        assert_eq!(cfg.fps, 24);
+        assert!(commands.as_mut().unwrap().try_recv().is_err());
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(control::Command::DisplayModes)
+        ));
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(control::Command::Volume { level: 50 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn restart_honors_stop_disconnect_and_closed_pipe() {
+        for (command, expected) in [
+            (Some(control::Command::Stop), RestartAction::Stop),
+            (Some(control::Command::Disconnect), RestartAction::Suspend),
+            (None, RestartAction::Stop),
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            if let Some(command) = command {
+                tx.send(command).unwrap();
+            }
+            drop(tx);
+            assert_eq!(
+                settle_restart(
+                    &mut Some(rx),
+                    &mut ClientConfig::default(),
+                    &mut std::collections::VecDeque::new()
+                )
+                .await,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_command_changes_codec_and_interrupts_backoff() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let command: control::Command =
+            serde_json::from_str(r#"{"cmd":"reconnect","codec":"h265"}"#).unwrap();
+        tx.send(command).unwrap();
+        let mut commands = Some(rx);
+        let mut cfg = ClientConfig::default();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_or_stop(&mut commands, Some(60_000), &mut cfg),
+        )
+        .await
+        .expect("manual reconnect must interrupt backoff");
+        assert!(!stopped);
+        assert_eq!(cfg.codec, CodecId::H265AnnexB);
+    }
+
+    #[tokio::test]
+    async fn reconnect_without_codec_preserves_codec_and_invalid_codec_allows_stop() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(serde_json::from_str(r#"{"cmd":"reconnect"}"#).unwrap())
+            .unwrap();
+        let mut commands = Some(rx);
+        let mut cfg = ClientConfig {
+            codec: CodecId::H265AnnexB,
+            ..ClientConfig::default()
+        };
+        assert!(!wait_or_stop(&mut commands, Some(60_000), &mut cfg).await);
+        assert_eq!(cfg.codec, CodecId::H265AnnexB);
+        tx.send(control::Command::Reconnect {
+            codec: Some("invalid".into()),
+        })
+        .unwrap();
+        tx.send(control::Command::Stop).unwrap();
+        assert!(wait_or_stop(&mut commands, Some(60_000), &mut cfg).await);
+        assert_eq!(cfg.codec, CodecId::H265AnnexB);
+    }
+
+    #[tokio::test]
+    async fn suspended_session_waits_for_resume_and_applies_quality() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut commands = Some(rx);
+        let mut cfg = ClientConfig::default();
+        let mut waiting = Box::pin(wait_or_stop(&mut commands, None, &mut cfg));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        tx.send(control::Command::SetFps { fps: 30 }).unwrap();
+        tx.send(control::Command::SetBitrate { kbps: 4000 })
+            .unwrap();
+        tx.send(control::Command::Reconnect { codec: None })
+            .unwrap();
+        assert!(!waiting.await);
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.max_kbps, 4000);
+    }
+
+    #[tokio::test]
+    async fn suspended_session_stops_when_its_command_pipe_closes() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        let mut commands = Some(rx);
+        assert!(wait_or_stop(&mut commands, None, &mut ClientConfig::default()).await);
+    }
+
     #[test]
     fn display_mode_commands_parse_from_shell_json() {
         let request: control::Command =
