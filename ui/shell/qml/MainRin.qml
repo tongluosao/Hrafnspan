@@ -99,16 +99,14 @@ QW.Window {
     function switchCodec(c) {
         if (!c || c.length === 0 || c === root.codec)
             return;
-        const live = viewer && (viewer.state === "connected" || viewer.state === "playing")
+        const live = viewer && viewer.running
+                     && (viewer.state === "connecting" || viewer.state === "connected" || viewer.state === "playing")
                      && viewer.lastAddress.length > 0 && root.page === "session";
         root.codec = c;
         if (viewer) viewer.setDefaultCodec(c);
         if (!live)
             return;
-        if (viewer.lastAddress.indexOf("account:") === 0)
-            viewer.startAccountSession(viewer.lastAddress.slice(8), c, root.targetFps, root.maxKbps);
-        else
-            viewer.start(viewer.lastAddress, c, root.targetFps, root.maxKbps, "");
+        viewer.reconnectSession(c);
     }
 
     function toggleFullScreen() {
@@ -317,21 +315,18 @@ QW.Window {
                 qualityOpen: root.startQuality && root.sessionActive
                 onDisconnectRequested: {
                     if (viewer)
-                        viewer.stop();
+                        viewer.disconnectSession();
                     root.page = "home";
                 }
                 onBackRequested: {
                     if (viewer)
-                        viewer.stop();
+                        viewer.disconnectSession();
                     root.page = "home";
                 }
                 onReconnectRequested: {
                     if (!viewer)
                         return;
-                    if (viewer.lastAddress.indexOf("account:") === 0)
-                        root.connectAccount(viewer.lastAddress.slice(8), "");
-                    else
-                        root.connectTo(viewer.lastAddress, "");
+                    viewer.reconnectSession(root.codec);
                 }
                 onCodecChosen: function (c) { root.switchCodec(c) }
                 onFpsChosen: function (f) { root.targetFps = f }

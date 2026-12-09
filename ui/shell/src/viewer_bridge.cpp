@@ -706,7 +706,42 @@ void ViewerBridge::setState(const QString &state)
 void ViewerBridge::start(const QString &address, const QString &codec, int fps, int maxKbps,
                           const QString &pairCode)
 {
+    if (pairCode.isEmpty() && address.trimmed() == m_lastAddress && !m_sessionLinkCode.isEmpty()) {
+        setDefaultQuality(fps, maxKbps);
+        reconnectSession(codec);
+        return;
+    }
     startInternal(address, QString(), codec, fps, maxKbps, pairCode);
+}
+
+void ViewerBridge::disconnectSession()
+{
+    if (!running() || m_playMode || m_state != QStringLiteral("connected")) {
+        stop();
+        return;
+    }
+    m_sessionSuspended = true;
+    sendCommand(QByteArrayLiteral("{\"cmd\":\"disconnect\"}"));
+    setState(QStringLiteral("disconnected"));
+}
+
+void ViewerBridge::reconnectSession(const QString &codec)
+{
+    const QString requested = codec.isEmpty() ? m_lastCodec : codec;
+    if (running()) {
+        m_sessionSuspended = false;
+        setDefaultCodec(requested);
+        setFps(m_lastFps);
+        setBitrate(m_lastMaxKbps);
+        const QJsonObject command{{QStringLiteral("cmd"), QStringLiteral("reconnect")},
+                                  {QStringLiteral("codec"), requested}};
+        sendCommand(QJsonDocument(command).toJson(QJsonDocument::Compact));
+        return;
+    }
+    const QString address = m_sessionAddress.isEmpty() && m_sessionLinkCode.isEmpty()
+            && m_sessionAccountTarget.isEmpty() ? m_lastAddress : m_sessionAddress;
+    startInternal(address, m_sessionLinkCode, requested, m_lastFps, m_lastMaxKbps,
+                  m_sessionPairCode, m_sessionAccountTarget);
 }
 
 void ViewerBridge::startAccountSession(const QString &deviceId, const QString &codec, int fps,
@@ -781,6 +816,12 @@ void ViewerBridge::startInternal(const QString &address, const QString &linkCode
 
     if (running())
         stop();
+    // Keep the original entry point in memory, including temporary pairing credentials.
+    m_sessionSuspended = false;
+    m_sessionAddress = address;
+    m_sessionLinkCode = linkCode;
+    m_sessionPairCode = pairCode;
+    m_sessionAccountTarget = accountTarget;
     m_offlineDir.reset();
     m_offlineReturn.clear();
     emit offlineReturnChanged();
@@ -1605,6 +1646,7 @@ void ViewerBridge::playFile(const QString &path)
         fail(tr("录像文件不存在：%1").arg(path));
         return;
     }
+    m_sessionSuspended = false;
     m_playPath = path;
     m_playLoggedSec = -1;
     m_playPositionMs = 0;
@@ -1665,6 +1707,9 @@ void ViewerBridge::stopRecording()
 
 void ViewerBridge::stop()
 {
+    // Cancel before draining stdout: a queued connected status must not reopen
+    // the session while the process is shutting down.
+    m_sessionSuspended = true;
     if (m_playMode) {
         m_playMode = false;
         m_playPositionMs = 0;
@@ -1672,8 +1717,10 @@ void ViewerBridge::stop()
         m_playLoggedSec = -1;
         emit playChanged();
     }
-    if (!running())
+    if (!running()) {
+        setState(QStringLiteral("disconnected"));
         return;
+    }
     // 先让 viewer 关 QUIC 并发 Bye 再释放运行时：立刻 terminate 会让被控端一直占着，直到空闲超时。
     m_proc.write("{\"cmd\":\"stop\"}\n");
     m_proc.waitForBytesWritten(100);
@@ -1723,6 +1770,8 @@ void ViewerBridge::consume()
 void ViewerBridge::handleStatus(const QByteArray &json)
 {
     const QJsonObject obj = QJsonDocument::fromJson(json).object();
+    if (m_sessionSuspended)
+        return;
     if (obj.contains(QStringLiteral("windowsSessions"))) {
         const QJsonObject prompt = obj.value(QStringLiteral("windowsSessions")).toObject();
         const QJsonArray rows = prompt.value(QStringLiteral("sessions")).toArray();
@@ -2583,7 +2632,7 @@ void ViewerBridge::onFinished(int exitCode, QProcess::ExitStatus status)
     if (m_state != QStringLiteral("disconnected"))
         setState(QStringLiteral("disconnected"));
     // 连接码被拒时是我们主动 kill 的，退出码没有信息量：真正的原因已经显示过。
-    if (exitCode != 0 && !m_rejectedReasonShown) {
+    if (exitCode != 0 && !m_rejectedReasonShown && !m_sessionSuspended) {
         // 已有具体原因时不要再覆盖：退出码是结果，那句话才是用户能据以动手的原因；盖掉之后界面只剩「退出码 1」，下一步建议也随之丢掉。
         if (!m_lastError.isEmpty()) {
             qInfo("viewer exit: code=%d after-reason=shown", exitCode);

@@ -315,7 +315,7 @@ ApplicationWindow {
                 text: qsTr("断开")
                 onClicked: {
                     if (viewer)
-                        viewer.stop();
+                        viewer.disconnectSession();
                     root.page = "home";
                 }
             }
