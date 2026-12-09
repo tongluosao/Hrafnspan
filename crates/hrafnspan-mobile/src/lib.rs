@@ -469,6 +469,7 @@ enum Cmd {
     Management(hrafnspan_proto::ManagementRequest),
     /// 按显示器序号切换显示模式。refresh=0 表示沿用当前刷新率。
     SetOutputMode {
+        follow_controller: bool,
         output: u32,
         width: u32,
         height: u32,
@@ -3133,10 +3134,16 @@ async fn run_session(
                             width,
                             height,
                             refresh,
-                        })) => match client
-                            .send_output_mode(output, width, height, refresh)
-                            .await
-                        {
+                            follow_controller,
+                        })) => match if follow_controller {
+                            client
+                                .follow_controller(output, width, height, refresh)
+                                .await
+                        } else {
+                            client
+                                .send_output_mode(output, width, height, refresh)
+                                .await
+                        } {
                             Ok(()) => {
                                 info!(event = "set_output_mode", output, width, height, refresh)
                             }
@@ -5006,6 +5013,17 @@ pub unsafe extern "C" fn orm_set_display_mode(
     height: c_int,
     refresh: c_int,
 ) -> c_int {
+    unsafe { queue_display_mode(sess, output, width, height, refresh, false) }
+}
+
+unsafe fn queue_display_mode(
+    sess: *mut OrSession,
+    output: c_int,
+    width: c_int,
+    height: c_int,
+    refresh: c_int,
+    follow_controller: bool,
+) -> c_int {
     let Some(sess) = (unsafe { sess.as_ref() }) else {
         return -1;
     };
@@ -5021,6 +5039,7 @@ pub unsafe extern "C" fn orm_set_display_mode(
         return -5;
     }
     let cmd = Cmd::SetOutputMode {
+        follow_controller,
         output: output as u32,
         width: width as u32,
         height: height as u32,
@@ -5032,7 +5051,7 @@ pub unsafe extern "C" fn orm_set_display_mode(
     }
 }
 
-/// 按需切到本机模式表里**没有**的分辨率：走同一条 `SetOutputMode` 通道，被控端在本机没有该档时会先按需建一块虚拟屏（agent 侧 try_vdd_for_mode），所以不需要新协议。
+/// 请求跟随控制端本机模式，允许被控端按需启用虚拟屏。
 /// 入队即返回，不等结果——真正的成败看 `event="display_mode_ok"/"display_mode_fail"` 与模式表刷新。
 ///
 /// 返回：0 已入队 / -1 空会话 / -2 通道已关 / -3 参数非法 / -5 对端没开显示模式能力（也就谈不上虚拟屏）。
@@ -5047,7 +5066,7 @@ pub unsafe extern "C" fn orm_request_display_mode(
     height: c_int,
     refresh: c_int,
 ) -> c_int {
-    unsafe { orm_set_display_mode(sess, output, width, height, refresh) }
+    unsafe { queue_display_mode(sess, output, width, height, refresh, true) }
 }
 
 /// 开始把收到的画面录到 `path`（安卓侧传应用私有目录里的 `.h264`）。

@@ -1066,6 +1066,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hrafnspan-common",
+ "hrafnspan-elevate",
  "hrafnspan-update",
  "hrafnspan-vdd",
  "tracing",

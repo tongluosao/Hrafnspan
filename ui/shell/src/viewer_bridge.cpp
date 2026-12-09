@@ -1507,9 +1507,10 @@ void ViewerBridge::setOutput(int index)
     sendCommand(QStringLiteral("{\"cmd\":\"set_output\",\"index\":%1}").arg(index).toUtf8());
 }
 
-void ViewerBridge::setDisplayMode(int output, int width, int height, int refreshHz)
+void ViewerBridge::setDisplayMode(int output, int width, int height, int refreshHz, bool followController)
 {
-    if (!m_displayProfileKey.isEmpty())
+    m_requestedDisplayMode.clear();
+    if (!followController && !m_displayProfileKey.isEmpty())
         m_requestedDisplayMode = {output, width, height, refreshHz};
     QJsonObject obj;
     obj.insert(QStringLiteral("cmd"), QStringLiteral("set_display_mode"));
@@ -1517,6 +1518,7 @@ void ViewerBridge::setDisplayMode(int output, int width, int height, int refresh
     obj.insert(QStringLiteral("width"), width);
     obj.insert(QStringLiteral("height"), height);
     obj.insert(QStringLiteral("refresh_hz"), refreshHz);
+    obj.insert(QStringLiteral("follow_controller"), followController);
     // 先清掉上一轮的错误：否则用户改完再点看到的还是上一轮红字，会以为这次又被拒；新结果随后从状态行回来。
     if (!m_displayModeError.isEmpty()) {
         m_displayModeError.clear();

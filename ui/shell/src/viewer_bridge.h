@@ -298,7 +298,7 @@ public slots:
     // 切换被控端采集的显示器（0 起）；被控端不声明该能力时会被忽略并回日志。
     Q_INVOKABLE void setOutput(int index);
     // 按显示器序号切分辨率/刷新率（刷新率 0 = 沿用当前）；只发请求，结果由状态行 displayModeResult 回来（成功与拒绝都有）。
-    Q_INVOKABLE void setDisplayMode(int output, int width, int height, int refreshHz);
+    Q_INVOKABLE void setDisplayMode(int output, int width, int height, int refreshHz, bool followController = false);
     Q_INVOKABLE void followHostDisplayMode(int output, int width, int height, int refreshHz);
     // 重新请求模式表：打开画质抽屉时刷新一次，避免显示上一次会话的旧列表。
     Q_INVOKABLE void requestDisplayModes();

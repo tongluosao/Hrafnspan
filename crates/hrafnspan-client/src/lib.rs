@@ -3711,6 +3711,18 @@ impl Client {
         Ok(())
     }
 
+    pub async fn follow_controller(
+        &mut self,
+        output: u32,
+        width: u32,
+        height: u32,
+        refresh: u32,
+    ) -> Result<(), ClientError> {
+        let req = validate_output_mode(output, width, height, refresh)?;
+        self.writer.send(&Message::FollowController(req)).await?;
+        Ok(())
+    }
+
     /// 把一组本机路径写进对端剪贴板（CF_HDROP）。
     ///
     /// 只发路径、不发内容：调用方应先把文件传过去，再用 ClientEvent::FileWritten 里的**对端路径**——本机路径在对端根本不存在。

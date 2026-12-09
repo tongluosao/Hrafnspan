@@ -516,6 +516,10 @@ pub fn monitor_present() -> Result<bool, VddError> {
 /// Privileged operation limited to a unique ROOT\MTTVDD adapter.
 pub fn set_adapter_enabled(enabled: bool) -> Result<(), VddError> {
     let node = single_adapter()?.ok_or(VddError::NotInstalled("没有 MTT 适配器"))?;
+    set_node_enabled(node, enabled)
+}
+
+pub(crate) fn set_node_enabled(node: u32, enabled: bool) -> Result<(), VddError> {
     let currently_enabled = !node_disabled(node)?;
     if currently_enabled == enabled {
         return Ok(());

@@ -1672,9 +1672,12 @@ public class MainActivity extends Activity
         reapplyingDeviceDisplay = true;
         try {
             String mode = saved.getDisplayMode();
+            // Saved dimensions apply to the current output without entering follow-controller mode.
+            String output = "mode:" + SessionUi.INSTANCE.getSelectedOutput() + ":";
             if (mode.startsWith("mode:")) {
-                // DXGI output indices can change between connections: apply saved dimensions to the captured output.
-                mode = "displaymode:" + mode.substring(mode.indexOf(':', 5) + 1);
+                mode = output + mode.substring(mode.indexOf(':', 5) + 1);
+            } else if (mode.startsWith("displaymode:")) {
+                mode = output + mode.substring(12);
             }
             if (!mode.isEmpty()) {
                 handleOverlayAction(mode);
@@ -3649,7 +3652,7 @@ public class MainActivity extends Activity
                     Log.i(TAG, "requestDisplayMode 未注册，回落 setDisplayMode rc=" + rc);
                 }
                 Log.i(TAG, "请求分辨率 " + w + "x" + h + "@" + hz + " 屏" + output + " rc=" + rc);
-                trackDisplayRequest(rc, id);
+                trackDisplayRequest(rc, "");
             }
         } else if ("followhost".equals(id)) {
             ResolutionChoice original = ResolutionChoice.Companion.originalMode(

@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::backend::{BackendKind, DisplayInfo, InstallOptions, InstallReport, UninstallReport};
+use crate::backend::{BackendKind, InstallOptions, InstallReport, UninstallReport};
 use crate::mtt;
 use crate::payload;
 use crate::settings::Settings;
@@ -63,9 +63,9 @@ pub fn is_elevated() -> bool {
     result.is_ok() && elevation.TokenIsElevated != 0
 }
 
-/// 安装驱动：校验载荷 -> 校验签名 -> 导入证书 -> 建设备并装驱动 -> 等枚举。
+/// 校验并安装驱动，最终保留一个停用的适配器。
 ///
-/// 顺序不能换：先校验再复制再动系统，任何一步失败都停在「没改过系统」的状态。
+/// 在创建设备节点前校验载荷、准备配置和发布者证书。
 pub fn install(opts: &InstallOptions) -> Result<InstallReport, VddError> {
     let source = opts
         .source_dir
@@ -99,6 +99,18 @@ pub fn install(opts: &InstallOptions) -> Result<InstallReport, VddError> {
         )));
     }
 
+    if mtt::device_present()? {
+        repair_idle(opts.wait_ms)?;
+        return Ok(InstallReport {
+            backend: BackendKind::Mtt,
+            install_dir,
+            config_dir: mtt::registry_config_dir(),
+            thumbprints: Vec::new(),
+            display_count: mtt::list_displays()?.len(),
+            applied: true,
+        });
+    }
+
     copy_payload(&source, &install_dir)?;
     // 复制之后再校验一遍落盘文件：这一步能抓住「复制过程被安全软件写坏/截断」，
     // 代价是 4 个文件的哈希，几毫秒。
@@ -127,20 +139,18 @@ pub fn install(opts: &InstallOptions) -> Result<InstallReport, VddError> {
     thumbprints.sort();
     thumbprints.dedup();
 
-    install_driver(&inf)?;
-    // 设备节点在 UpdateDriverForPlugAndPlayDevices 返回时就已注册；不要拿
-    //「桌面 attach 的显示器」当安装成功判据——那要等驱动读到配置、IddCx 建好输出，
-    // 而配置正是下一步才写的（先等屏 = 死锁）。
-    wait_for_device(opts.wait_ms)?;
     ensure_config(&install_dir)?;
-    let displays = wait_for_displays(opts.wait_ms);
+    install_driver(&inf)?;
+    wait_for_device(opts.wait_ms)?;
+    mtt::set_adapter_enabled(false)?;
+    wait_for_idle(opts.wait_ms)?;
 
     Ok(InstallReport {
         backend: BackendKind::Mtt,
         install_dir,
         config_dir: mtt::registry_config_dir(),
         thumbprints,
-        display_count: displays.len(),
+        display_count: 0,
         applied: true,
     })
 }
@@ -250,45 +260,46 @@ fn wait_for_device(wait_ms: u64) -> Result<(), VddError> {
     }
 }
 
-/// 尽量等到桌面 attach 的虚拟屏；超时只告警，不算安装失败
-/// （拓扑 attach 受会话/显示配置影响，设备节点和管道才是驱动可用的硬判据）。
-fn wait_for_displays(wait_ms: u64) -> Vec<DisplayInfo> {
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(wait_ms.max(1_000));
-    let mut extended = false;
-    let mut reloaded = false;
+/// The old installer copied its pinned payload before registering the adapter.
+pub fn repair_needed() -> Result<bool, VddError> {
+    Ok(payload::installed_version().is_some()
+        && mtt::registry_config_dir().is_some()
+        && mtt::device_present()?)
+}
+
+pub fn repair_idle(wait_ms: u64) -> Result<(), VddError> {
+    if !repair_needed()? {
+        // A separately installed MTT adapter belongs to its own installer.
+        return Ok(());
+    }
+    if !is_elevated() {
+        return Err(VddError::Privilege(
+            "修复旧版虚拟显示器需要管理员权限".into(),
+        ));
+    }
+    if (mtt::monitor_present()? || !mtt::list_displays()?.is_empty())
+        && !crate::has_non_driver_display()
+    {
+        return Err(VddError::Mtt(
+            "请先恢复其他显示器，再运行旧版虚拟显示器修复".into(),
+        ));
+    }
+    remove_extra_devices(true)?;
+    mtt::set_adapter_enabled(false)?;
+    wait_for_idle(wait_ms)
+}
+
+fn wait_for_idle(wait_ms: u64) -> Result<(), VddError> {
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(1_000));
     loop {
-        match mtt::list_displays() {
-            Ok(displays) if !displays.is_empty() => return displays,
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(event = "vdd_list_displays_failed", error = %error, "枚举虚拟屏失败（继续等）");
-            }
-        }
-        // 新装的 IddCx 屏不会自动进桌面拓扑；给驱动 2 s 建输出，再请求一次扩展。
-        // 只试一次：用户已有的多屏布局不应被反复重置。
-        if !extended && started.elapsed() >= Duration::from_secs(2) {
-            extended = true;
-            if let Err(error) = mtt::extend_desktop() {
-                tracing::warn!(event = "vdd_extend_desktop_failed", error = %error, "扩展桌面失败（继续等）");
-            }
-        }
-        // RELOAD 只发一次，而且等驱动把首轮 InitAdapter 跑完：设备刚启动时连发 RELOAD 会把 UMDF 驱动打进 c0000005 崩溃/重启循环（事件 10111）。
-        if !reloaded && started.elapsed() >= Duration::from_secs(3) {
-            reloaded = true;
-            if let Err(error) = mtt::reload() {
-                tracing::warn!(event = "vdd_reload_failed", error = %error, "重载配置失败（继续等）");
-            }
+        if mtt::adapter_disabled()? && !mtt::monitor_present()? && mtt::list_displays()?.is_empty()
+        {
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            tracing::warn!(
-                event = "vdd_displays_not_attached",
-                wait_ms = wait_ms.max(1_000),
-                "设备与配置已就绪，但桌面拓扑里还没出现虚拟屏：可稍后重载或重启会话"
-            );
-            return Vec::new();
+            return Err(VddError::Mtt("Windows 未完成虚拟显示器移除".into()));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 
@@ -361,12 +372,25 @@ pub fn install_driver(inf: &Path) -> Result<(), VddError> {
                 Some(&data as *const SP_DEVINFO_DATA),
             )
             .map_err(|error| ddi_error("SetupDiCallClassInstaller(DIF_REGISTERDEVICE)", error))?;
-            Ok::<(), VddError>(())
+            // Keep the root node dormant before binding the INF and starting UMDF.
+            let installed =
+                mtt::set_node_enabled(data.DevInst, false).and_then(|()| bind_driver(inf));
+            if installed.is_err() {
+                let mut reboot = BOOL(0);
+                if let Err(error) =
+                    DiUninstallDevice(HWND::default(), devinfo, &data, 0, Some(&mut reboot))
+                {
+                    tracing::warn!(%error, "回滚新建的 MTT 设备节点失败");
+                }
+            }
+            installed
         })();
         let _ = SetupDiDestroyDeviceInfoList(devinfo);
-        created?;
+        created
     }
+}
 
+fn bind_driver(inf: &Path) -> Result<(), VddError> {
     let inf_wide: Vec<u16> = inf
         .as_os_str()
         .encode_wide()
@@ -404,6 +428,10 @@ pub fn install_driver(inf: &Path) -> Result<(), VddError> {
 
 /// 移除所有 ROOT\MTTVDD 设备节点，返回移除个数。
 pub fn remove_devices() -> Result<usize, VddError> {
+    remove_extra_devices(false)
+}
+
+fn remove_extra_devices(keep_first: bool) -> Result<usize, VddError> {
     if !is_elevated() {
         return Err(VddError::Privilege(
             "移除驱动设备需要管理员权限".to_string(),
@@ -413,6 +441,8 @@ pub fn remove_devices() -> Result<usize, VddError> {
     unsafe {
         let devinfo = SetupDiGetClassDevsW(Some(&DISPLAY_CLASS_GUID), None, None, DIGCF_PRESENT)
             .map_err(|error| ddi_error("SetupDiGetClassDevsW", error))?;
+        let mut kept = !keep_first;
+        let mut devices = Vec::new();
         let mut removed = 0usize;
         let mut index = 0u32;
         loop {
@@ -432,6 +462,13 @@ pub fn remove_devices() -> Result<usize, VddError> {
             {
                 continue;
             }
+            if !kept {
+                kept = true;
+                continue;
+            }
+            devices.push((data, instance_id));
+        }
+        for (data, instance_id) in devices {
             let mut reboot = BOOL(0);
             match DiUninstallDevice(HWND::default(), devinfo, &data, 0, Some(&mut reboot)) {
                 Ok(()) => {

@@ -2044,6 +2044,8 @@ pub enum Message {
     DisplayModesRequest,
     /// 按显示器序号切换模式（需 CAP_DISPLAY_MODES）。
     SetOutputMode(SetOutputMode),
+    /// Optional intent on the SetOutputMode payload.
+    FollowController(SetOutputMode),
 }
 
 impl Message {
@@ -2101,7 +2103,7 @@ impl Message {
             Self::CursorAnim(_) => MessageKind::CursorAnim,
             Self::DisplayModes(_) => MessageKind::DisplayModes,
             Self::DisplayModesRequest => MessageKind::DisplayModesRequest,
-            Self::SetOutputMode(_) => MessageKind::SetOutputMode,
+            Self::SetOutputMode(_) | Self::FollowController(_) => MessageKind::SetOutputMode,
             Self::Bye => MessageKind::Bye,
         }
     }
@@ -2141,7 +2143,7 @@ impl Message {
             Self::CursorShape(m) => m.validate()?,
             Self::CursorAnim(m) => m.validate()?,
             Self::DisplayModes(m) => m.validate()?,
-            Self::SetOutputMode(m) => m.validate()?,
+            Self::SetOutputMode(m) | Self::FollowController(m) => m.validate()?,
             Self::FileStartTree(m) => m.validate()?,
             Self::FileAccept(m) => m.validate()?,
             Self::VoiceFormat(m) => m.validate()?,
@@ -2198,6 +2200,11 @@ impl Message {
             Self::CursorAnim(m) => postcard::to_allocvec(m),
             Self::DisplayModes(m) => postcard::to_allocvec(m),
             Self::SetOutputMode(m) => postcard::to_allocvec(m),
+            Self::FollowController(m) => postcard::to_allocvec(m).map(|mut payload| {
+                // Older peers read the original four fields and ignore trailing bytes.
+                payload.push(1);
+                payload
+            }),
             Self::FileStartTree(m) => postcard::to_allocvec(m),
             Self::FileAccept(m) => postcard::to_allocvec(m),
             Self::VoiceFormat(m) => postcard::to_allocvec(m),
@@ -2445,10 +2452,15 @@ impl Message {
                 Self::DisplayModes(m)
             }
             MessageKind::SetOutputMode => {
-                let m: SetOutputMode = postcard::from_bytes(payload).map_err(dec)?;
+                let (m, intent): (SetOutputMode, _) =
+                    postcard::take_from_bytes(payload).map_err(dec)?;
                 // 这条请求最终会调系统的显示设置 API，尺寸规则必须在解析处就拦住。
                 m.validate()?;
-                Self::SetOutputMode(m)
+                if intent == [1] {
+                    Self::FollowController(m)
+                } else {
+                    Self::SetOutputMode(m)
+                }
             }
         })
     }
@@ -3358,6 +3370,12 @@ mod tests {
         ]);
         roundtrip(Message::DisplayModes(modes.clone()));
         roundtrip(Message::SetOutputMode(SetOutputMode::new(1, 1280, 720, 60)));
+        let mode = SetOutputMode::new(1, 1280, 720, 60);
+        let follow = Message::FollowController(mode);
+        let bytes = follow.to_bytes().unwrap();
+        let legacy: SetOutputMode = postcard::from_bytes(&bytes[5..]).unwrap();
+        assert_eq!(legacy, mode);
+        roundtrip(follow);
 
         // 单行描述是日志与界面共用的格式，refresh=0 不能多出一个 "@0"。
         assert_eq!(

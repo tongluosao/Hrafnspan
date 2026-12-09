@@ -73,7 +73,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 ; 驱动要管理员：勾选也不会让安装器整体提权，而是在安装最后一步单独弹一次 UAC（见 [Code]）。
 ; checkedonce：首次安装默认勾上（计划要求 VDD 成为随包默认的虚拟屏方案），用户取消后记住选择；
 ; 无管理员/策略受限的机器即使勾着也不会卡住安装——UAC 拒绝只提示、不动其余流程。
-Name: "vdddriver"; Description: "安装虚拟显示器驱动（远程桌面需要虚拟屏，需管理员授权；跳过则沿用已安装的 MTT 适配器）"; GroupDescription: "虚拟显示器:"; Flags: checkedonce
+Name: "vdddriver"; Description: "安装虚拟显示器驱动（选择“跟随本机”时按需启用，需管理员授权）"; GroupDescription: "虚拟显示器:"; Flags: checkedonce
 
 [Files]
 ; recursesubdirs：把 qml、rinui、platforms、styles 全部带进包。
@@ -105,7 +105,7 @@ Type: filesandordirs; Name: "{app}"
 // 为什么不在 [Run] 里直接写 Filename: setup.exe --vdd install：
 // 安装器本身是 per-user（PrivilegesRequired=lowest），直接 Exec 只会以普通权限跑，
 // 驱动装不上；而 Inno 也没有给单个 [Run] 项提权的开关。这里用 ShellExecute 的
-// "runas" 动词单独拉起 setup.exe，UAC 只出现在「装驱动」这一个动作上，
+// "runas" 动词单独拉起 setup.exe，为驱动安装或旧版修复请求 UAC 授权，
 // 用户拒绝授权时安装器其余部分照常完成（驱动可以之后再装）。
 
 function VddRegistered(): Boolean;
@@ -117,26 +117,46 @@ begin
          or RegValueExists(HKLM64, 'SOFTWARE\MikeTheTech\VirtualDisplayDriver', 'VDDPATH');
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function OwnedVddInstalled(): Boolean;
 var
   ResultCode: Integer;
 begin
+  Result := Exec(ExpandConstant('{app}\hrafnspan-setup.exe'), '--vdd repair-needed',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Action, SetupExe, WorkDir: String;
+  ResultCode: Integer;
+  Started: Boolean;
+begin
   if CurStep <> ssPostInstall then Exit;
-  // 静默安装不弹 UAC：无人值守部署里弹窗会挂住整个流程。
-  // 需要驱动的管理员请在提权后单独跑：hrafnspan-setup.exe --vdd install
-  if WizardSilent then Exit;
-  if not WizardIsTaskSelected('vdddriver') then Exit;
-  if not ShellExec('runas', ExpandConstant('{app}\hrafnspan-setup.exe'),
-       '--vdd install', ExpandConstant('{app}'), SW_SHOWNORMAL,
-       ewWaitUntilTerminated, ResultCode) then
+  ResultCode := 0;
+  SetupExe := ExpandConstant('{app}\hrafnspan-setup.exe');
+  WorkDir := ExpandConstant('{app}');
+
+  // Repair a bundled legacy adapter even when the optional driver task is unchecked.
+  if VddRegistered() and OwnedVddInstalled() then Action := 'repair'
+  else if WizardIsTaskSelected('vdddriver') then Action := 'install'
+  else Exit;
+
+  if WizardSilent then
   begin
-    MsgBox('无法启动驱动安装（UAC 被拒绝？）。可稍后以管理员身份运行：' + #13#10 +
-           ExpandConstant('{app}\hrafnspan-setup.exe --vdd install'), mbError, MB_OK);
-    Exit;
-  end;
-  if ResultCode <> 0 then
-    MsgBox('驱动安装未完成（退出码 ' + IntToStr(ResultCode) + '）。可稍后以管理员身份运行：' + #13#10 +
-           ExpandConstant('{app}\hrafnspan-setup.exe --vdd install'), mbError, MB_OK);
+    // Elevated unattended deployments can repair an existing adapter without UAC.
+    if Action <> 'repair' then Exit;
+    Started := Exec(SetupExe, '--vdd ' + Action, WorkDir, SW_HIDE,
+      ewWaitUntilTerminated, ResultCode);
+  end
+  else
+    Started := ShellExec('runas', SetupExe, '--vdd ' + Action, WorkDir,
+      SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
+
+  if Started and (ResultCode = 0) then Exit;
+  Log('Virtual display action failed: ' + Action + ' (' + IntToStr(ResultCode) + ')');
+  if not WizardSilent then
+    MsgBox('虚拟显示器驱动操作未完成。请确认已恢复物理屏幕，并以管理员身份运行：' + #13#10 +
+           SetupExe + ' --vdd ' + Action, mbError, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -149,6 +169,7 @@ begin
   // 没装过驱动就别弹 UAC；也避免在别人的机器上做无意义的提权请求。
   if not VddRegistered() then Exit;
   if not FileExists(ExpandConstant('{app}\hrafnspan-setup.exe')) then Exit;
+  if not OwnedVddInstalled() then Exit;
   ShellExec('runas', ExpandConstant('{app}\hrafnspan-setup.exe'), '--vdd uninstall',
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // 卸载驱动失败不阻断卸载：文件被占用时保留驱动比留下半个安装目录更好收拾，

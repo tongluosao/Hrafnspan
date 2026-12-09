@@ -29,6 +29,7 @@ use crate::desk;
 use crate::{log_line, token};
 
 pub const SERVICE_NAME: &str = "HrafnspanElevation";
+const VDD_SERVICE_NAME: &str = "HrafnspanVdd";
 const SERVICE_DISPLAY: &str = "Hrafnspan Elevation";
 const ENABLE_MTT: u32 = 128;
 const DISABLE_MTT: u32 = 129;
@@ -43,8 +44,8 @@ fn win32_code(e: &windows::core::Error) -> u32 {
     (e.code().0 as u32) & 0xFFFF
 }
 
-fn bin_path(exe: &Path) -> String {
-    format!("\"{}\" service", exe.display())
+fn bin_path(exe: &Path, arguments: &str) -> String {
+    format!("\"{}\" {arguments}", exe.display())
 }
 
 struct ScHandle(SC_HANDLE);
@@ -79,12 +80,26 @@ fn wait_while(service: &ScHandle, pending: SERVICE_STATUS_CURRENT_STATE) -> Resu
 
 /// 注册或更新服务，保留现有注册记录和服务 ACL。
 pub fn install(exe: &Path) -> Result<()> {
+    install_service(exe, SERVICE_NAME, SERVICE_DISPLAY, "service")
+}
+
+pub fn install_vdd_service(exe: &Path) -> Result<()> {
+    install_service(
+        exe,
+        VDD_SERVICE_NAME,
+        "Hrafnspan Virtual Display",
+        "--vdd service",
+    )?;
+    start_service(VDD_SERVICE_NAME)
+}
+
+fn install_service(exe: &Path, name: &str, display: &str, arguments: &str) -> Result<()> {
     let exe = std::path::absolute(exe).context("解析安全桌面服务程序路径")?;
     if !exe.is_file() {
         return Err(anyhow!("服务程序不存在：{}", exe.display()));
     }
-    let cmd = HSTRING::from(bin_path(&exe));
-    let name = HSTRING::from(SERVICE_NAME);
+    let cmd = HSTRING::from(bin_path(&exe, arguments));
+    let name = HSTRING::from(name);
     // SAFETY: Owned handles and HSTRING arguments remain live during SCM calls.
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
@@ -131,7 +146,7 @@ pub fn install(exe: &Path) -> Result<()> {
             Err(e) => return Err(e).context("打开已注册的安全桌面服务失败"),
         }
 
-        let display = HSTRING::from(SERVICE_DISPLAY);
+        let display = HSTRING::from(display);
         let _created = ScHandle(
             CreateServiceW(
                 scm.0,
@@ -157,12 +172,16 @@ pub fn install(exe: &Path) -> Result<()> {
 /// 启动服务。幂等：已在运行（ERROR_SERVICE_ALREADY_RUNNING=1056）也算成功。
 /// 不把 start 塞进 install：安装包、e2e 脚本、手工重装要能分别验证「安装 → sc start」。
 pub fn start() -> Result<()> {
+    start_service(SERVICE_NAME)
+}
+
+fn start_service(name: &str) -> Result<()> {
     // SAFETY: SCM/服务句柄成对关闭；HSTRING 在调用期间有效。
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
             .map(ScHandle)
             .map_err(|e| anyhow!("OpenSCManagerW 失败：{e}（需要管理员）"))?;
-        let name = HSTRING::from(SERVICE_NAME);
+        let name = HSTRING::from(name);
         let service = OpenServiceW(scm.0, &name, SERVICE_START | SERVICE_QUERY_STATUS)
             .map(ScHandle)
             .context("打开安全桌面服务失败")?;
@@ -189,12 +208,25 @@ pub fn start() -> Result<()> {
 
 /// Ask the local SCM to change the state of the fixed MTT adapter.
 pub fn set_mtt_enabled(enabled: bool) -> Result<()> {
+    let result = send_mtt_control(VDD_SERVICE_NAME, enabled);
+    if result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<windows::core::Error>())
+        .is_some_and(|error| win32_code(error) == ERROR_SERVICE_DOES_NOT_EXIST.0)
+    {
+        return send_mtt_control(SERVICE_NAME, enabled);
+    }
+    result
+}
+
+fn send_mtt_control(name: &str, enabled: bool) -> Result<()> {
     // SAFETY: The local SCM and service handles are owned by the wrappers.
     unsafe {
         let scm = ScHandle(OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?);
         let service = ScHandle(OpenServiceW(
             scm.0,
-            &HSTRING::from(SERVICE_NAME),
+            &HSTRING::from(name),
             SERVICE_USER_DEFINED_CONTROL,
         )?);
         ControlService(
@@ -209,11 +241,45 @@ pub fn set_mtt_enabled(enabled: bool) -> Result<()> {
 
 /// 注销服务。服务不存在视为成功（卸载要能重复执行）。
 pub fn uninstall() -> Result<()> {
+    uninstall_service(SERVICE_NAME)
+}
+
+pub fn stop_vdd_service() -> Result<()> {
+    // SAFETY: local SCM handles are closed by their wrappers.
+    unsafe {
+        let scm = ScHandle(OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?);
+        let service = match OpenServiceW(
+            scm.0,
+            &HSTRING::from(VDD_SERVICE_NAME),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ) {
+            Ok(handle) => ScHandle(handle),
+            Err(e) if win32_code(&e) == ERROR_SERVICE_DOES_NOT_EXIST.0 => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut status = wait_while(&service, SERVICE_START_PENDING)?;
+        if status.dwCurrentState != SERVICE_STOPPED && status.dwCurrentState != SERVICE_STOP_PENDING
+        {
+            ControlService(service.0, SERVICE_CONTROL_STOP, &mut status)?;
+        }
+        if wait_while(&service, SERVICE_STOP_PENDING)?.dwCurrentState != SERVICE_STOPPED {
+            anyhow::bail!("虚拟显示器服务未停止");
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall_vdd_service() -> Result<()> {
+    stop_vdd_service()?;
+    uninstall_service(VDD_SERVICE_NAME)
+}
+
+fn uninstall_service(name: &str) -> Result<()> {
     // SAFETY: 同 install，句柄成对关闭。
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
             .map_err(|e| anyhow!("OpenSCManagerW 失败：{e}（需要管理员）"))?;
-        let name = HSTRING::from(SERVICE_NAME);
+        let name = HSTRING::from(name);
         let service = match OpenServiceW(scm, &name, SERVICE_ALL_ACCESS) {
             Ok(service) => service,
             Err(e) if win32_code(&e) == 1060 => {
@@ -307,7 +373,19 @@ unsafe extern "system" fn handler(
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
-    let name = HSTRING::from(SERVICE_NAME);
+    run_service_main(false);
+}
+
+unsafe extern "system" fn vdd_service_main(_argc: u32, _argv: *mut PWSTR) {
+    run_service_main(true);
+}
+
+fn run_service_main(vdd_only: bool) {
+    let name = HSTRING::from(if vdd_only {
+        VDD_SERVICE_NAME
+    } else {
+        SERVICE_NAME
+    });
     // SAFETY: 注册回调；失败时服务无法向 SCM 报状态，直接退出。
     match unsafe { RegisterServiceCtrlHandlerExW(&name, Some(handler), None) } {
         Ok(handle) => {
@@ -317,6 +395,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     }
     report(SERVICE_START_PENDING, 0);
     report(SERVICE_RUNNING, SERVICE_ACCEPT_STOP);
+    if vdd_only {
+        while !STOP.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        report(SERVICE_STOPPED, 0);
+        return;
+    }
     let cfg = WatchConfig::from_env();
     if let Err(e) = watch(&cfg) {
         log_line(
@@ -329,14 +414,19 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
 /// 接管服务控制（由 SCM 调用，正常路径不会返回）。
 pub fn run_service() -> Result<()> {
-    let mut name: Vec<u16> = SERVICE_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    run_dispatcher(SERVICE_NAME, service_main)
+}
+
+pub fn run_vdd_service() -> Result<()> {
+    run_dispatcher(VDD_SERVICE_NAME, vdd_service_main)
+}
+
+fn run_dispatcher(name: &str, main: unsafe extern "system" fn(u32, *mut PWSTR)) -> Result<()> {
+    let mut name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let table = [
         SERVICE_TABLE_ENTRYW {
             lpServiceName: PWSTR(name.as_mut_ptr()),
-            lpServiceProc: Some(service_main),
+            lpServiceProc: Some(main),
         },
         SERVICE_TABLE_ENTRYW {
             lpServiceName: PWSTR::null(),
@@ -874,7 +964,7 @@ mod tests {
     fn service_binary_path_is_quoted() {
         let path = Path::new(r"C:\Program Files\Hrafnspan\hrafnspan-elevate.exe");
         assert_eq!(
-            bin_path(path),
+            bin_path(path, "service"),
             r#""C:\Program Files\Hrafnspan\hrafnspan-elevate.exe" service"#
         );
     }

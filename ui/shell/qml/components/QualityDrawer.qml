@@ -39,7 +39,7 @@ Rectangle {
     signal applyOutput(int index)
     // 请求被控端重发模式表：抽屉每次打开都刷一次，避免显示上一台机器/切换前的旧列表。
     signal modesRequested()
-    signal applyDisplayMode(int output, int width, int height, int refreshHz)
+    signal applyDisplayMode(int output, int width, int height, int refreshHz, bool followController)
     signal followHostDisplayMode(int output, int width, int height, int refreshHz)
     signal followControllerRequested()
     signal refreshRequested()
@@ -92,8 +92,10 @@ Rectangle {
         return modeTables.length > 0 ? modeTables[0] : null;
     }
     readonly property int modeOutput: currentModes ? currentModes.index : currentOutput
+    readonly property bool virtualDisplayActive: outputs.some(output => (output.label || "").includes("MTT VDD"))
+    readonly property var selectableModes: virtualDisplayActive ? originalMode : currentModes
     property var resolutions: {
-        var all = currentModes && currentModes.modes ? currentModes.modes : [];
+        var all = selectableModes && selectableModes.modes ? selectableModes.modes : [];
         var result = [], seen = {};
         for (var i = 0; i < all.length; ++i) {
             var m = all[i], key = m.width + "×" + m.height;
@@ -112,10 +114,10 @@ Rectangle {
         selectedResolution = mode;
         const rates = refreshRates(mode);
         const refresh = followRefresh && mode.refresh > 0 ? mode.refresh : rates[rates.length - 1];
-        applyDisplayMode(modeOutput, mode.width, mode.height, refresh);
+        applyDisplayMode(modeOutput, mode.width, mode.height, refresh, !!followRefresh);
     }
     function refreshRates(mode) {
-        var all = currentModes && currentModes.modes ? currentModes.modes : [];
+        var all = selectableModes && selectableModes.modes ? selectableModes.modes : [];
         var result = [];
         for (var i = 0; i < all.length; ++i) {
             var m = all[i];
@@ -313,7 +315,7 @@ Rectangle {
                                 Button {
                                     width: dimensionList.width
                                     text: qsTr("退出虚拟屏")
-                                    visible: drawer.outputs.some(output => (output.label || "").includes("MTT VDD"))
+                                    visible: drawer.virtualDisplayActive
                                     enabled: !!drawer.originalMode
                                     onClicked: {
                                         const original = drawer.originalMode;
@@ -350,7 +352,7 @@ Rectangle {
                                         text: modelData > 0 ? modelData + " Hz" : qsTr("最高可用")
                                         onClicked: {
                                             var m = drawer.selectedResolution;
-                                            drawer.applyDisplayMode(drawer.modeOutput, m.width, m.height, modelData);
+                                            drawer.applyDisplayMode(drawer.modeOutput, m.width, m.height, modelData, false);
                                         }
                                     }
                                 }

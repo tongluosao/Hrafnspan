@@ -4,7 +4,7 @@
 //!   hrafnspan-setup --install [--dir <路径>] [--service on|off] [--dry-run]
 //!   hrafnspan-setup --uninstall [--keep-files]
 //!   hrafnspan-setup --status
-//!   hrafnspan-setup --vdd install|uninstall|status   （驱动装/卸需要管理员）
+//!   hrafnspan-setup --vdd install|repair|uninstall|status   （驱动装/卸需要管理员）
 //!   hrafnspan-setup --apply-pending [--pending-dir <路径>] [--pending-pubkey <公钥>] [--pending-args "/S"] [--dry-run]
 
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ struct Args {
     status: bool,
 
     /// 虚拟显示器驱动：install / uninstall / status（装/卸需要管理员权限）。
-    #[arg(long, value_name = "ACTION", value_parser = ["install", "uninstall", "status"])]
+    #[arg(long, value_name = "ACTION", value_parser = ["install", "repair", "repair-needed", "uninstall", "status", "service"])]
     vdd: Option<String>,
 
     /// 绿包所在目录（默认本 exe 所在目录）。
@@ -137,6 +137,20 @@ fn vdd_command(action: &str, args: &Args) -> Result<()> {
     use hrafnspan_vdd::{backend, detect, payload, BackendKind, MttState};
 
     match action {
+        "service" => hrafnspan_elevate::svc::run_vdd_service(),
+        "repair-needed" => {
+            if !hrafnspan_vdd::provision::repair_needed()? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        "repair" => {
+            if !args.dry_run && hrafnspan_vdd::provision::repair_needed()? {
+                hrafnspan_vdd::provision::repair_idle(10_000)?;
+                install_vdd_service()?;
+            }
+            Ok(())
+        }
         "status" => {
             let detected = detect();
             let names: Vec<&str> = detected.iter().map(|kind| kind.short()).collect();
@@ -149,23 +163,29 @@ fn vdd_command(action: &str, args: &Args) -> Result<()> {
                 }
             );
             println!("vdd: elevated={}", hrafnspan_vdd::provision::is_elevated());
-            match hrafnspan_vdd::mtt::probe() {
-                MttState::Installed {
-                    version,
-                    config_dir,
-                } => {
-                    println!(
-                        "vdd: mtt=installed({}) config={}",
-                        version.as_deref().unwrap_or("unknown"),
-                        config_dir.display()
-                    );
-                    match hrafnspan_vdd::mtt::list_displays() {
-                        Ok(displays) => println!("vdd: mtt_displays={}", displays.len()),
-                        Err(e) => println!("vdd: mtt_displays=error reason={e}"),
+            if hrafnspan_vdd::mtt::adapter_disabled()? {
+                println!("vdd: mtt=standby displays=0");
+            } else {
+                match hrafnspan_vdd::mtt::probe() {
+                    MttState::Installed {
+                        version,
+                        config_dir,
+                    } => {
+                        println!(
+                            "vdd: mtt=installed({}) config={}",
+                            version.as_deref().unwrap_or("unknown"),
+                            config_dir.display()
+                        );
+                        match hrafnspan_vdd::mtt::list_displays() {
+                            Ok(displays) => println!("vdd: mtt_displays={}", displays.len()),
+                            Err(e) => println!("vdd: mtt_displays=error reason={e}"),
+                        }
+                    }
+                    MttState::NotInstalled => println!("vdd: mtt=not-installed"),
+                    MttState::DriverError(reason) => {
+                        println!("vdd: mtt=driver-error reason={reason}")
                     }
                 }
-                MttState::NotInstalled => println!("vdd: mtt=not-installed"),
-                MttState::DriverError(reason) => println!("vdd: mtt=driver-error reason={reason}"),
             }
             println!("vdd: install_dir={}", payload::install_dir().display());
             match bundled_payload_dir(args) {
@@ -197,6 +217,9 @@ fn vdd_command(action: &str, args: &Args) -> Result<()> {
                 dry_run: args.dry_run,
             };
             let report = backend(BackendKind::Mtt).install(&options)?;
+            if report.applied && hrafnspan_vdd::provision::repair_needed()? {
+                install_vdd_service()?;
+            }
             println!(
                 "vdd: install applied={} dir={} config={} displays={} thumbprints={}",
                 report.applied,
@@ -224,6 +247,13 @@ fn vdd_command(action: &str, args: &Args) -> Result<()> {
                     "卸载虚拟显示器驱动需要管理员权限：请以管理员身份运行 hrafnspan-setup.exe --vdd uninstall。当前会话不是管理员，未做任何修改。"
                 );
             }
+            if !args.dry_run {
+                hrafnspan_elevate::svc::uninstall_vdd_service()?;
+                let exe = vdd_service_exe()?;
+                if exe.exists() {
+                    std::fs::remove_file(exe)?;
+                }
+            }
             let report = backend(BackendKind::Mtt).uninstall(args.dry_run)?;
             println!(
                 "vdd: uninstall applied={} removed_devices={} install_dir_removed={} kept_certs={}",
@@ -241,6 +271,31 @@ fn vdd_command(action: &str, args: &Args) -> Result<()> {
         }
         other => anyhow::bail!("未知的 --vdd 动作：{other}"),
     }
+}
+
+fn vdd_service_exe() -> Result<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    // The SYSTEM service must point outside the per-user installation directory.
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)? };
+    let result = unsafe { path.to_string() };
+    unsafe { CoTaskMemFree(Some(path.0.cast())) };
+    Ok(PathBuf::from(result?)
+        .join("Hrafnspan VDD")
+        .join("hrafnspan-vdd-service.exe"))
+}
+
+fn install_vdd_service() -> Result<()> {
+    anyhow::ensure!(
+        hrafnspan_vdd::provision::is_elevated(),
+        "安装虚拟显示器服务需要管理员权限"
+    );
+    let destination = vdd_service_exe()?;
+    hrafnspan_elevate::svc::stop_vdd_service()?;
+    std::fs::create_dir_all(destination.parent().context("无法定位虚拟显示器服务目录")?)?;
+    std::fs::copy(std::env::current_exe()?, &destination)?;
+    hrafnspan_elevate::svc::install_vdd_service(&destination)
 }
 
 /// 找随包的 third_party\vdd：优先 --source 指定的绿包目录（开发时直接指向仓库），

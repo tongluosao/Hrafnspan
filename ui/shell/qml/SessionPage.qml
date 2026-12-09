@@ -651,9 +651,9 @@ Item {
             drawer.controllerResolution = viewer.controllerResolution();
             drawer.chooseResolution(drawer.controllerResolution, true);
         }
-        onApplyDisplayMode: function (output, width, height, refreshHz) {
+        onApplyDisplayMode: function (output, width, height, refreshHz, followController) {
             if (viewer)
-                viewer.setDisplayMode(output, width, height, refreshHz);
+                viewer.setDisplayMode(output, width, height, refreshHz, followController);
         }
         onFollowHostDisplayMode: function (output, width, height, refreshHz) {
             if (viewer) viewer.followHostDisplayMode(output, width, height, refreshHz);

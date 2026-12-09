@@ -1260,6 +1260,8 @@ mod control {
             width: u32,
             height: u32,
             refresh_hz: u32,
+            #[serde(default)]
+            follow_controller: bool,
         },
         /// 外壳送来的键鼠事件（坐标已经是画面像素坐标）。
         Input { event: InputPayload },
@@ -3891,12 +3893,19 @@ async fn run_session(
                         width,
                         height,
                         refresh_hz,
+                        follow_controller,
                     } => {
                         if client.supports_display_modes() {
-                            match client
-                                .send_output_mode(output, width, height, refresh_hz)
-                                .await
-                            {
+                            let result = if follow_controller {
+                                client
+                                    .follow_controller(output, width, height, refresh_hz)
+                                    .await
+                            } else {
+                                client
+                                    .send_output_mode(output, width, height, refresh_hz)
+                                    .await
+                            };
+                            match result {
                                 Ok(()) => info!(
                                     event = "set_display_mode",
                                     output, width, height, refresh_hz, "已下发显示模式切换"
@@ -6977,6 +6986,7 @@ mod tests {
                 width,
                 height,
                 refresh_hz,
+                follow_controller: false,
             } => assert_eq!((output, width, height, refresh_hz), (1, 1280, 720, 60)),
             other => panic!("期望 SetDisplayMode，实际 {other:?}"),
         }

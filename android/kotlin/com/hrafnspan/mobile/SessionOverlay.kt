@@ -977,8 +977,8 @@ private fun SettingsSheet(initialPage: String = "") {
 }
 
 private fun applyResolution(choice: ResolutionChoice) {
-    if (choice.onHost) SessionUi.send("mode:${choice.output}:${choice.width}:${choice.height}:${choice.refresh}")
-    else SessionUi.send("displaymode:${choice.width}:${choice.height}:${choice.refresh}")
+    if (choice.controllerNative) SessionUi.send("displaymode:${choice.width}:${choice.height}:${choice.refresh}")
+    else SessionUi.send("mode:${selectedOutputIndex()}:${choice.width}:${choice.height}:${choice.refresh}")
 }
 
 /** 设置面板里的分组卡片。 */
@@ -1328,7 +1328,11 @@ private fun resolutionChoices(): List<ResolutionChoice> {
     @Suppress("DEPRECATION")
     display.getRealSize(point)
     val refresh = display.refreshRate.takeIf { it.isFinite() }?.roundToInt()?.coerceIn(0, 480) ?: 0
-    return ResolutionChoice.listFor(SessionUi.modes, selectedOutputIndex(), point.x, point.y, refresh)
+    val output = selectedOutputIndex()
+    val modes = if (SessionUi.virtualDisplayActive) SessionUi.originalModes else SessionUi.modes
+    val modeOutput = if (SessionUi.virtualDisplayActive)
+        ResolutionChoice.originalMode(modes, output)?.output ?: output else output
+    return ResolutionChoice.listFor(modes, modeOutput, point.x, point.y, refresh)
 }
 
 @Composable
@@ -1414,7 +1418,7 @@ private fun ResolutionDialog(
                         if (virtualDisplayActive) {
                             skin.ListItem("退出虚拟屏", "", Modifier.fillMaxWidth(), null, null, onFollow)
                         }
-                        choices.filterNot { it.controllerNative }.forEach { choice ->
+                        choices.filter { it.onHost && !it.controllerNative }.forEach { choice ->
                             val active = choice.width == selected?.width && choice.height == selected?.height
                             skin.ListItem("${choice.width}×${choice.height}", if (!choice.onHost) "虚拟屏" else "",
                                 Modifier.fillMaxWidth(), null,
@@ -1425,7 +1429,8 @@ private fun ResolutionDialog(
                     selected?.let { choice ->
                         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                             skin.Label("刷新率", TextRole.BODY, null, Modifier.padding(8.dp))
-                            ResolutionChoice.refreshRates(SessionUi.modes, choice).forEach { hz ->
+                            val modes = if (virtualDisplayActive) SessionUi.originalModes else SessionUi.modes
+                            ResolutionChoice.refreshRates(modes, choice).forEach { hz ->
                                 skin.ListItem(if (hz > 0) "$hz Hz" else "最高可用", "", Modifier.fillMaxWidth(), null,
                                     if (choice.refresh == hz) { { skin.Badge("✓", skin.palette().accent, false, Modifier) } } else null,
                                     { if (!SessionUi.displayRequestPending) {

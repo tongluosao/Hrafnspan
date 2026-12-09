@@ -353,13 +353,13 @@ struct Args {
     #[arg(long, default_value = "off")]
     display_mode: String,
 
-    /// 虚拟显示器：off（默认）/ auto（装了外部 IDD 驱动就用）/ on（没装就报错退出）。
+    /// 虚拟显示器：off（默认）；auto/on 允许“跟随本机”按需使用已安装的驱动。
     /// 不自研驱动：复用外部已签名的间接显示驱动；退出后恢复原屏并移除临时虚拟屏。
     #[arg(long, default_value = "off")]
     virtual_display: String,
 
-    /// 虚拟显示器的模式：1920x1080 或 1920x1080@60。
-    #[arg(long, default_value = "1920x1080@60")]
+    // Retain the argument for older launchers. Follow-controller supplies the mode.
+    #[arg(long, hide = true, default_value = "1920x1080@60")]
     virtual_display_mode: String,
 
     // Accept old launch commands; virtual displays now always use an exclusive layout.
@@ -5058,8 +5058,7 @@ async fn suspend_capture_for_mode(stage: &AtomicU8) -> bool {
     false
 }
 
-/// 会话中途要一个本机模式表里没有的分辨率：先试按需虚拟屏。
-/// 返回 true 表示已经答复过控制端（成功或明确失败都算），不要再走物理屏切换——那条路只会让用户多等三秒。
+/// Handle a mode request that may enter or leave the session virtual display.
 #[allow(clippy::too_many_arguments)]
 async fn try_vdd_for_mode(
     vdd: &Arc<Mutex<capture_vdd::OnDemand>>,
@@ -5071,32 +5070,18 @@ async fn try_vdd_for_mode(
     mode_request: &AtomicU64,
     ctrl: &tokio::sync::mpsc::Sender<Message>,
     target: (u32, u32, u32),
+    follow_controller: bool,
 ) -> bool {
     let (width, height, refresh) = target;
     if !display_mode_enabled {
         return false;
     }
-    let returning_to_original = {
-        let saved = mode_guard.lock().unwrap_or_else(|e| e.into_inner());
-        saved.as_ref().is_some_and(|saved| {
-            let mode = saved.original();
-            (mode.width, mode.height) == (width, height)
-                && (refresh == 0 || refresh == mode.refresh)
-                && vdd
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active()
-                    .is_some()
-        })
-    };
     let (enabled, active) = {
         let vdd = vdd.lock().unwrap_or_else(|e| e.into_inner());
         (vdd.enabled(), vdd.active().is_some())
     };
-    let recreate = active && !capture_vdd::native_has(spec, width, height, refresh);
-    if !returning_to_original
-        && !recreate
-        && !capture_vdd::should_serve(enabled, spec, width, height, refresh)
+    if !active
+        && !(follow_controller && capture_vdd::should_serve(enabled, spec, width, height, refresh))
     {
         return false;
     }
@@ -5143,11 +5128,33 @@ async fn try_vdd_for_mode(
             .as_mut()
             .ok_or_else(|| ("未记录连接前的屏幕配置，已取消调整".to_string(), None))?;
         let mut display = vdd.lock().unwrap_or_else(|e| e.into_inner());
-        if returning_to_original {
-            return display.restore_target(saved).map_err(|error| (error, None));
+        if !follow_controller {
+            let mut original = display
+                .restore_target(saved)
+                .map_err(|error| (error, None))?;
+            let device = saved.device().to_owned();
+            match saved.apply(&device, width, height, refresh) {
+                Ok(mode) => {
+                    original.width = mode.width;
+                    original.height = mode.height;
+                    original.refresh = mode.refresh;
+                    return Ok(original);
+                }
+                Err(error) => {
+                    let _ = saved.restore();
+                    return Err((error.to_string(), Some(original)));
+                }
+            }
+        }
+        if let Some(target) = display.active() {
+            if (target.width, target.height) == (width, height)
+                && (refresh == 0 || target.refresh == refresh)
+            {
+                return Ok(target);
+            }
         }
         let result = (|| {
-            if recreate {
+            if active {
                 display
                     .restore_and_release(saved)
                     .map_err(|e| e.to_string())?;
@@ -5181,7 +5188,7 @@ async fn try_vdd_for_mode(
                 height = t.height,
                 refresh = t.refresh,
                 requested = %requested,
-                "已按需启用虚拟显示器并切换采集输出"
+                "已切换显示模式及采集输出"
             );
             let reply = DisplayModeResult::new(
                 true,
@@ -5216,11 +5223,11 @@ async fn try_vdd_for_mode(
                         info!(
                             event = "display_modes_repush",
                             outputs = count,
-                            "虚拟屏就绪后补发模式表"
+                            "已补发切换后的模式表"
                         );
                     }
                 }
-                Ok(_) => debug!("虚拟屏建好后仍然没有可用模式，跳过补发"),
+                Ok(_) => debug!("切换后没有可用模式，跳过补发"),
                 Err(e) => warn!(error = %e, "补发虚拟屏模式表时枚举失败"),
             }
         }
@@ -5833,11 +5840,12 @@ async fn main() -> Result<()> {
     let _wake_input = hrafnspan_capture::power::WakeInputGuard::start(wake_mode);
 
     // ---- 虚拟显示器（复用外部已签名的间接显示驱动；我们自己不写驱动）----
-    // 三个取值：off 完全不动；auto 装了就用、没装继续用物理屏；on 没装直接报错。
-    // 启动时就校验，但在已鉴权连接采完恢复基线之前绝不改动桌面。
-    let virtual_mode = match args.virtual_display.as_str() {
-        "off" => None,
-        "auto" | "on" => Some(hrafnspan_vdd::parse_mode(&args.virtual_display_mode)?),
+    let virtual_display_enabled = match args.virtual_display.as_str() {
+        "off" => false,
+        "auto" | "on" => {
+            hrafnspan_vdd::parse_mode(&args.virtual_display_mode)?;
+            true
+        }
         other => anyhow::bail!("未知 --virtual-display 取值: {other}（off/auto/on）"),
     };
 
@@ -6603,6 +6611,9 @@ async fn main() -> Result<()> {
                     continue;
                 }
             };
+            // Keep QUIC alive until the peer receives a rejected handshake and closes.
+            // Dropping its last handle can discard the queued authentication result.
+            let rejected_quic = connection.2.clone();
             if let Some(controller) = authenticate_controller(
                 connection,
                 &incoming_auth,
@@ -6614,6 +6625,8 @@ async fn main() -> Result<()> {
                 if incoming_tx.send(controller).await.is_err() {
                     return;
                 }
+            } else if let Some(connection) = rejected_quic {
+                let _ = tokio::time::timeout(Duration::from_secs(1), connection.closed()).await;
             }
         }
     });
@@ -6718,7 +6731,7 @@ async fn main() -> Result<()> {
         };
         let voice_cap = voice_player.is_some();
 
-        let mut capture_spec = parse_capture_spec(&args, None)?;
+        let capture_spec = parse_capture_spec(&args, None)?;
         // 切换前的显示模式记在这里；它随会话结束被丢弃，Drop 里恢复原模式。
         let original_display = match capture_spec {
             CaptureSpec::Dxgi { output } => hrafnspan_capture::display::device_name(output).ok(),
@@ -6737,49 +6750,7 @@ async fn main() -> Result<()> {
             );
         let mode_guard: Arc<std::sync::Mutex<Option<hrafnspan_capture::display::ModeRestore>>> =
             Arc::new(std::sync::Mutex::new(original_display));
-        // Own the virtual output only for this connection. Capture the baseline
-        // before adding it, including --virtual-display on at startup.
-        let mut vdd_ondemand = capture_vdd::OnDemand::new(virtual_mode.is_some());
-        let need_virtual = matches!(capture_spec, CaptureSpec::Dxgi { .. })
-            && (args.virtual_display == "on"
-                || (args.virtual_display == "auto" && !hrafnspan_vdd::has_non_driver_display()));
-        if need_virtual {
-            if let Some((width, height, refresh)) = virtual_mode {
-                let result = {
-                    let mut saved = mode_guard.lock().unwrap_or_else(|e| e.into_inner());
-                    match saved.as_mut() {
-                        Some(saved) => saved
-                            .prepare_change()
-                            .map_err(|e| e.to_string())
-                            .and_then(|()| vdd_ondemand.ensure(width, height, refresh)),
-                        None => Err("无法记录连接前屏幕配置，已取消启用虚拟屏".into()),
-                    }
-                };
-                match result {
-                    Ok(target) => {
-                        capture_spec = CaptureSpec::Dxgi {
-                            output: target.output,
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(saved) = mode_guard
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_mut()
-                        {
-                            if let Err(restore_error) = vdd_ondemand.restore_and_release(saved) {
-                                tracing::error!(error = %restore_error, "虚拟屏失败后恢复屏幕失败");
-                            }
-                        }
-                        if args.virtual_display == "on" {
-                            warn!(error = %error, "虚拟屏不可用，本次连接结束");
-                            continue;
-                        }
-                        warn!(error = %error, "虚拟屏不可用，继续使用当前屏幕");
-                    }
-                }
-            }
-        }
+        let vdd_ondemand = capture_vdd::OnDemand::new(virtual_display_enabled);
         // Explicit host permission enables native modes. The per-connection restore guard
         // checkpoints the original topology before changes; capture is released and reopened
         // around the display switch. GDI remains read-only.
@@ -7997,7 +7968,7 @@ async fn main() -> Result<()> {
                             let target = (req.width, req.height, req.refresh);
                             let capture_spec =
                                 *active_spec.lock().unwrap_or_else(|e| e.into_inner());
-                            // 本机没有这一档分辨率时先试按需虚拟屏（T2）；它答复过就到此为止。
+                            // Release a session virtual display before applying a native mode.
                             if !try_vdd_for_mode(
                                 &vdd_ondemand,
                                 display_mode_enabled,
@@ -8008,6 +7979,7 @@ async fn main() -> Result<()> {
                                 &mode_request,
                                 &ctrl_tx,
                                 target,
+                                false,
                             )
                             .await
                             {
@@ -8025,18 +7997,32 @@ async fn main() -> Result<()> {
                                 .await;
                             }
                         }
-                        Ok(Message::SetOutputMode(req)) => {
+                        Ok(
+                            message @ (Message::SetOutputMode(_) | Message::FollowController(_)),
+                        ) => {
+                            let follow_controller = matches!(message, Message::FollowController(_));
+                            let (Message::SetOutputMode(req) | Message::FollowController(req)) =
+                                message
+                            else {
+                                unreachable!();
+                            };
                             let target = (req.width, req.height, req.refresh);
                             let capture_spec =
                                 *active_spec.lock().unwrap_or_else(|e| e.into_inner());
-                            // 只对"正在采集的那块屏"给按需虚拟屏：改了别的屏既看不见也就没有
-                            // 回滚的时机（与 apply_display_mode 的 target_output 判据一致）。
+                            // A virtual output can be renumbered when its topology changes.
+                            // While it is active, a normal mode request targets the restored screen.
                             let current = match capture_spec {
                                 CaptureSpec::Dxgi { output } => output as u32,
                                 CaptureSpec::SyntheticMulti { output, .. } => output as u32,
                                 CaptureSpec::Synthetic { .. } | CaptureSpec::Gdi => 0,
                             };
-                            let served = req.output == current
+                            let leaving_virtual = !follow_controller
+                                && vdd_ondemand
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .active()
+                                    .is_some();
+                            let served = (req.output == current || leaving_virtual)
                                 && try_vdd_for_mode(
                                     &vdd_ondemand,
                                     display_mode_enabled,
@@ -8047,6 +8033,7 @@ async fn main() -> Result<()> {
                                     &mode_request,
                                     &ctrl_tx,
                                     target,
+                                    follow_controller,
                                 )
                                 .await;
                             if !served {

@@ -1,4 +1,4 @@
-//! 按需启用 MTT 虚拟屏：只有本机模式表里没有请求的尺寸时才动手。
+//! 响应控制端“跟随本机”请求，按需启用 MTT 虚拟屏。
 //! 串流期间只采集这块屏；连接级的 ModeRestore 基线负责恢复原拓扑（含 DPI）。
 #![cfg(windows)]
 
@@ -184,12 +184,11 @@ impl OnDemand {
     fn ensure_session(&mut self) -> Result<String, String> {
         if self.session.is_none() {
             use hrafnspan_vdd::mtt;
-            self.cleanup_mtt |= hrafnspan_vdd::has_non_driver_display()
-                && mtt::list_displays()
-                    .map_err(|error| error.to_string())?
-                    .is_empty();
+            self.cleanup_mtt =
+                hrafnspan_vdd::provision::repair_needed().map_err(|error| error.to_string())?;
             let reenabled = mtt::adapter_disabled().map_err(|error| error.to_string())?;
             if reenabled {
+                self.cleanup_mtt = true;
                 hrafnspan_elevate::svc::set_mtt_enabled(true)
                     .map_err(|error| format!("{error:#}"))?;
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
