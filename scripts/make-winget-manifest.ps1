@@ -171,7 +171,7 @@ function Invoke-TextCheck([string]$dir) {
 
 function Find-Python {
     if ($env:HRAFNSPAN_PYTHON -and (Test-Path -LiteralPath $env:HRAFNSPAN_PYTHON)) { return $env:HRAFNSPAN_PYTHON }
-    foreach ($candidate in @('G:\ANACONDA\python.exe', 'python.exe', 'python3.exe', 'py.exe')) {
+    foreach ($candidate in @('python.exe', 'python3.exe', 'py.exe')) {
         if ($candidate -match '[:\\/]') {
             if (Test-Path -LiteralPath $candidate) { return $candidate }
         } else {

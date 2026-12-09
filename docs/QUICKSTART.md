@@ -14,6 +14,9 @@
 双击 `Hrafnspan.exe`。不写注册表、不需要管理员权限，删掉目录即卸载；
 需要被控服务时，以管理员身份运行目录里的 `hrafnspan-setup.exe --service on`。
 
+**Android 控制端**：下载 `hrafnspan-<版本>-android-arm64.apk` 安装，
+要求 Android 8.0 及以上、arm64 设备。
+
 > 首次启动时 Windows 可能提示「未知发布者」，因为程序没有代码签名。
 > 到 Releases 核对 SHA-256 再放行。
 

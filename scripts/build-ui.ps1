@@ -26,26 +26,26 @@ $vsRoots = @()
 $vswhere = $null
 if (${env:ProgramFiles(x86)}) { $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe' }
 if ($vswhere -and (Test-Path -LiteralPath $vswhere)) {
-    $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
-    if ($found) { $vsRoots += $found.Trim() }
+    foreach ($found in @(& $vswhere -all -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null)) {
+        if ($found) { $vsRoots += $found.Trim() }
+    }
 }
 $vsRoots += @(
-    'G:\visual studio',
     'C:\Program Files\Microsoft Visual Studio\2022\Community',
     'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
 )
 # Test-Path 先过滤：不存在的盘符直接跳过，不能让 Join-Path 抛 DriveNotFoundException。
 $vsRoots = @($vsRoots | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
 
-$cmake = Find-First (@(
-    'G:\visual studio\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe',
-    'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-) + @((Get-Command cmake.exe -ErrorAction SilentlyContinue).Source)) 'cmake.exe'
+$cmakeCandidates = @()
+$ninjaCandidates = @()
+foreach ($root in $vsRoots) {
+    $cmakeCandidates += ($root + '\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
+    $ninjaCandidates += ($root + '\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe')
+}
+$cmake = Find-First ($cmakeCandidates + @((Get-Command cmake.exe -ErrorAction SilentlyContinue).Source)) 'cmake.exe'
 
-$ninja = Find-First (@(
-    'G:\visual studio\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe',
-    'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
-) + @((Get-Command ninja.exe -ErrorAction SilentlyContinue).Source)) 'ninja.exe'
+$ninja = Find-First ($ninjaCandidates + @((Get-Command ninja.exe -ErrorAction SilentlyContinue).Source)) 'ninja.exe'
 
 # 导入 MSVC 环境（cl/link/INCLUDE/LIB），Ninja 生成器必须能找到 cl。
 # 调用方已经进好 MSVC 环境（如 CI 的 msvc-dev-cmd）时不再重复导入。

@@ -12,6 +12,8 @@ param(
     [switch]$NoLegacyName,
     [switch]$SkipRust,
     [switch]$SkipUi,
+    # 打包机不装 Qt 时，复用一个已部署好 Qt 运行时的目录（CI 里由 UI job 产出）。
+    [string]$PredeployedQt = '',
     [switch]$SkipInstaller,
     # CI 首次构建需要联网拉 crates；本地默认仍用 --offline 保证可复现。
     [switch]$AllowNetwork,
@@ -24,7 +26,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $QtRoot) { throw '未设置 QT_ROOT：请设置 QT_ROOT 环境变量指向 Qt 的 msvc2022_64 目录（或用 -QtRoot 传入）' }
+if (-not $QtRoot -and -not $PredeployedQt) { throw '未设置 QT_ROOT：请设置 QT_ROOT 环境变量指向 Qt 的 msvc2022_64 目录（或用 -QtRoot 传入）' }
 if (-not $CargoTarget) {
     if ($env:CARGO_TARGET_DIR) { $CargoTarget = $env:CARGO_TARGET_DIR } else { $CargoTarget = Join-Path $repo 'target' }
 }
@@ -239,6 +241,11 @@ Step '摆二进制与文档' {
     Write-Host '  third_party\vdd：4 个文件已放，SHA256 校验通过'
 
     $rinuiSrc = Join-Path (Split-Path -Parent $shellExe) 'rinui'
+    # 打包机只拿得到预部署目录时，RinUI 从那里取（CI 的外壳 artifact 只带 bin 下的 exe）。
+    if (-not (Test-Path -LiteralPath (Join-Path $rinuiSrc 'RinUI\qmldir')) -and $PredeployedQt) {
+        $fallback = Join-Path $PredeployedQt 'rinui'
+        if (Test-Path -LiteralPath (Join-Path $fallback 'RinUI\qmldir')) { $rinuiSrc = $fallback }
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $rinuiSrc 'RinUI\qmldir'))) {
         throw ('缺少 RinUI 模块 ' + $rinuiSrc + '；先跑 scripts\build-ui.ps1（POST_BUILD 会复制）')
     }
@@ -288,19 +295,39 @@ Step '写入 BUILD-INFO.txt（构建溯源）' {
 }
 
 Step '部署 Qt 运行时' {
-    $wind = Join-Path $QtRoot 'bin\windeployqt.exe'
-    if (-not (Test-Path -LiteralPath $wind)) { throw ('找不到 windeployqt：' + $wind) }
-    $stagedExe = Join-Path $stage $ExeName
+    if ($PredeployedQt) {
+        if (-not (Test-Path -LiteralPath $PredeployedQt)) { throw ('找不到预部署的 Qt 运行时目录：' + $PredeployedQt) }
+        # robocopy 覆盖合并到发布目录（Copy-Item -Recurse 遇到已存在子目录会嵌套）。
+        & robocopy $PredeployedQt $stage /E /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw ('复制预部署 Qt 运行时失败（robocopy 退出码 ' + $LASTEXITCODE + '）') }
+        Write-Host ('  (复用 UI job 预部署的 Qt 运行时：' + $PredeployedQt + ')')
+    } else {
+        $wind = Join-Path $QtRoot 'bin\windeployqt.exe'
+        if (-not (Test-Path -LiteralPath $wind)) { throw ('找不到 windeployqt：' + $wind) }
 
-    & $wind $stagedExe --no-translations --include-plugins qico --qmldir (Join-Path $repo 'ui\shell\qml') | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'windeployqt（外壳）失败' }
+        & $wind $stagedExe --no-translations --include-plugins qico --qmldir (Join-Path $repo 'ui\shell\qml') | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'windeployqt（外壳）失败' }
 
-    & $wind $stagedExe --no-translations --qmldir (Join-Path $stage 'rinui') | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'windeployqt（RinUI 依赖）失败' }
+        & $wind $stagedExe --no-translations --qmldir (Join-Path $stage 'rinui') | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'windeployqt（RinUI 依赖）失败' }
+    }
 
-    $redist = @(Get-ChildItem -Path 'G:\visual studio\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue)
-    if ($redist.Count -eq 0) {
-        $redist = @(Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue)
+    # 用 vswhere 枚举所有 VS 安装，再退到 Program Files 通配；不写死盘符（CI 与其他机器的 VS 路径不同）。
+    $redistPatterns = @()
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        foreach ($vsRoot in @(& $vswhere -all -products * -property installationPath 2>$null)) {
+            if ($vsRoot) { $redistPatterns += (Join-Path $vsRoot.Trim() 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT') }
+        }
+    }
+    $redistPatterns += @(
+        (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT')
+    )
+    $redist = @()
+    foreach ($pattern in $redistPatterns) {
+        if ($redist.Count -gt 0) { break }
+        $redist = @(Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue | Sort-Object FullName)
     }
     if ($redist.Count -gt 0) {
         $crt = $redist[-1]

@@ -39,12 +39,13 @@ Android 可作控制端，被控端未完成。数据面用 Rust，界面用 Qt 
 
 1. **安装版（推荐）**：`hrafnspan-<版本>-setup-win64.exe`。双击安装，装进开始菜单与「设置 → 应用」，随时可正常卸载；安装最后可选装虚拟显示器驱动（需要一次管理员授权）。
 2. **便携版**：`hrafnspan-<版本>-portable-win64.zip`。解压到任意目录，双击 `Hrafnspan.exe` 运行，不写注册表，删掉目录即卸载。
+3. **Android 控制端**：`hrafnspan-<版本>-android-arm64.apk`。要求 Android 8.0 及以上、arm64 设备。
 
-两者功能相同。安装版多了快捷方式与卸载项；便携版目录里同样带 `hrafnspan-setup.exe`，需要注册被控服务或被驱动时以管理员身份运行它。
-两个文件由 GitHub Actions 在打 tag 时自动构建，同一批还会给出 `SHA256SUMS.txt`。
+前两个功能相同。安装版多了快捷方式与卸载项；便携版目录里同样带 `hrafnspan-setup.exe`，需要注册被控服务或被驱动时以管理员身份运行它。
+三个文件由 GitHub Actions 在打 tag 时自动构建，同一批还会给出 `SHA256SUMS.txt`。
 
 程序没有代码签名，SmartScreen 会提示「未知发布者」，核对发布页的 SHA-256 后放行即可。
-Android 端在 Releases 下载 APK，要求 Android 8.0 及以上。
+APK 由发布密钥签名，之后同密钥的版本可直接覆盖安装。
 
 ## 配对模式
 

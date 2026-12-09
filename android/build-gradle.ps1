@@ -12,11 +12,16 @@
 param(
     [switch]$Install,
     [switch]$BuildRust,
-    [string]$Sdk = "$env:LOCALAPPDATA\Android\Sdk",
+    [string]$Sdk = '',
     [string]$Addr = ""
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $Sdk) {
+    if ($env:ANDROID_HOME) { $Sdk = $env:ANDROID_HOME }
+    elseif ($env:ANDROID_SDK_ROOT) { $Sdk = $env:ANDROID_SDK_ROOT }
+    else { $Sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+}
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $androidDir = Join-Path $root "android"
 $buildDir = Join-Path $androidDir "build"
