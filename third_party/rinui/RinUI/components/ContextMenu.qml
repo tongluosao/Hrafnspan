@@ -49,7 +49,7 @@ Popup {
 
     implicitWidth: minimumWidth
     implicitHeight: Math.min(listView.contentHeight + consts.listInset * 2, maximumHeight)
-    closePolicy: Popup.CloseOnPressOutside
+    closePolicy: Popup.CloseOnPressOutside | Popup.CloseOnEscape
     focus: true
 
     // 隐藏的测量文本：与列表项使用同一 Text/字体，用于计算最长单行宽度
@@ -70,6 +70,9 @@ Popup {
         anchors.fill: parent  // 清除边距
         anchors.topMargin: consts.listInset
         anchors.bottomMargin: consts.listInset
+
+        Keys.onReturnPressed: if (currentIndex >= 0) itemClicked(currentIndex)
+        Keys.onEnterPressed: if (currentIndex >= 0) itemClicked(currentIndex)
 
         onItemClicked: function(index) {
             contextMenu.close()
@@ -418,13 +421,9 @@ Popup {
         color: Theme.currentTheme.colors.backgroundAcrylicColor
         border.color: Theme.currentTheme.colors.controlBorderColor
 
-        // 阴影 / Shadow //
-        layer.enabled: true
-        layer.effect: Shadow {
-            id: shadow
-            style: "flyout"
-            source: background
-        }
+        // Keep the opaque surface in the normal scene graph. A layer effect
+        // can disappear on software renderers, leaving options over page text.
+        border.width: 1
     }
 
     // 动画：高度从起始高度展开到最终高度，y 以相同缓动同步移动；

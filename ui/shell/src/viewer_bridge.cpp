@@ -1086,32 +1086,6 @@ void ViewerBridge::setRoute(const QString &route)
     emit routeChanged();
 }
 
-bool ViewerBridge::setConnectionMode(const QString &mode)
-{
-    const QString normalized = mode.trimmed().toLower();
-    if (normalized != QLatin1String("pair") && normalized != QLatin1String("account")) {
-        qWarning("connection mode: rejected invalid=%s", qPrintable(normalized));
-        return false;
-    }
-    // 会话中不允许切换：模式决定「首页主入口是哪条路」，正在连时换掉会让用户分不清当前连接是哪种模式发起的。
-    if (running()) {
-        qInfo("connection mode: rejected locked=1 requested=%s", qPrintable(normalized));
-        return false;
-    }
-    if (normalized == m_connectionMode) {
-        // 重复点同一项不写盘、不发信号：设置页不要因为一次误点闪一下。
-        qInfo("connection mode: unchanged=%s", qPrintable(normalized));
-        return true;
-    }
-    m_connectionMode = normalized;
-    m_settings->setValue(QStringLiteral("connection/mode"), normalized);
-    m_settings->sync();
-    qInfo("connection mode: %s locked=0 saved=1", qPrintable(normalized));
-    emit connectionModeChanged();
-    emit settingsChanged();
-    return true;
-}
-
 QString ViewerBridge::presenceServiceUrl() const
 {
     return m_settings->value(QStringLiteral("presence/url")).toString();
@@ -2669,14 +2643,6 @@ void ViewerBridge::loadSettings()
     if (m_volume < 0 || m_volume > 100)
         m_volume = 100;
 
-    // 只有 pair/account 两个合法值；配置被手改成别的就回到 pair，而不是让界面显示空模式（两个主按钮都不亮）。
-    m_connectionMode = m_settings->value(QStringLiteral("connection/mode"), QStringLiteral("pair"))
-                           .toString()
-                           .trimmed()
-                           .toLower();
-    if (m_connectionMode != QLatin1String("account"))
-        m_connectionMode = QStringLiteral("pair");
-
     // 设备名单独存（"地址\t名字"）：老配置没有这一项时列表仍只显示地址。
     m_names.clear();
     const QStringList storedNames = m_settings->value(QStringLiteral("devices/names")).toStringList();
@@ -2733,7 +2699,6 @@ void ViewerBridge::loadSettings()
     }
 
     // 两行 ASCII 摘要：脚本靠它们断言重启后模式还在、设备还在，不用解析界面。
-    qInfo("connection mode: %s loaded=1", qPrintable(m_connectionMode));
     qInfo("devices: n=%d routes=%d", int(m_devices.size()), int(m_lastRoutes.size()));
 }
 

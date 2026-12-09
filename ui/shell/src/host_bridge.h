@@ -11,7 +11,7 @@
 class QTimer;
 
 // 本机被控桥：拉起 hrafnspan-agent，把 stdout/stderr 里的配对码、设备 id、状态、连过几次抬成 QML 属性（日志行是对外契约，解析不到就保留原值）。
-// agent 仍是子进程，关窗口时由析构收掉。
+// agent 仍是子进程；关闭主窗口后继续运行，托盘退出时收掉。
 class HostBridge : public QObject
 {
     Q_OBJECT

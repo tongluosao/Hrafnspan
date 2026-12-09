@@ -29,17 +29,11 @@ Item {
     property int targetFps: 60
     property int maxKbps: 8000
     property int fitMode: 0
-    // 当前连接模式（pair / account），由 MainRin 绑定；落盘在 ViewerBridge::setConnectionMode。
-    property string connectionMode: "pair"
-
     signal backRequested()
-    signal connectionModeChosen(string mode)
     signal codecChosen(string codec)
     signal fpsChosen(int fps)
     signal bitrateChosen(int kbps)
     signal fitModeChosen(int mode)
-    // 「被控」分组的「打开」按钮：本页不持有弹窗，交给 MainRin 打开。
-    signal hostOpenRequested()
 
     // 静音前的音量：取消静音回到原来的电平，不粗暴拉满。
     property int lastAudibleVolume: 100
@@ -312,63 +306,6 @@ Item {
                     id: groupConnection
                     width: parent.width
                     title: qsTr("连接")
-
-                    UiSettingRow {
-                        title: qsTr("连接模式")
-                        // 会话中禁用并说明原因：只灰掉不解释，用户会以为坏了。
-                        description: viewer && viewer.connectionModeLocked
-                                     ? qsTr("会话中不能切换")
-                                     : ""
-
-                        // 二选一做下拉而非两个按钮：深色主题下按钮选中态只差几个灰阶。
-                        ComboBox {
-                            id: modeBox
-                            width: 150
-                            height: UiTokens.controlHeight
-                            anchors.verticalCenter: parent.verticalCenter
-                            model: [qsTr("配对模式"), qsTr("账号模式")]
-                            currentIndex: page.connectionMode === "account" ? 1 : 0
-                            enabled: viewer ? !viewer.connectionModeLocked : true
-                            onActivated: function (index) {
-                                page.connectionModeChosen(index === 1 ? "account" : "pair")
-                            }
-                        }
-                    }
-
-                    UiSettingRow {
-                        title: qsTr("上次连接的地址")
-                        divider: false
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: (viewer && viewer.lastAddress.length > 0) ? viewer.lastAddress : qsTr("（无）")
-                            typography: Typography.Caption
-                            color: UiTokens.textSecondary
-                            wrapMode: Text.NoWrap
-                        }
-                    }
-
-                    UiSettingRow {
-                        title: qsTr("设备地址服务")
-                        description: presenceField.invalid
-                                     ? qsTr("请输入有效的 HTTPS 或 HTTP 地址")
-                                     : qsTr("换网络后查找已配对设备，留空关闭")
-
-                        TextField {
-                            id: presenceField
-                            property bool invalid: false
-                            width: 260
-                            height: UiTokens.controlHeight
-                            anchors.verticalCenter: parent.verticalCenter
-                            placeholderText: "https://"
-                            text: viewer ? viewer.presenceServiceUrl : ""
-                            onTextEdited: invalid = false
-                            onEditingFinished: {
-                                if (viewer)
-                                    invalid = !viewer.setPresenceServiceUrl(text)
-                            }
-                        }
-                    }
 
                     // ---- 中继 ----
                     // 房间名由中继地址派生（RelayBridge::deriveRoom），不让手填，避免两端抄错。
@@ -712,24 +649,6 @@ Item {
                     title: qsTr("被控")
 
                     UiSettingRow {
-                        title: qsTr("连接码 / 配对码")
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: host && host.running ? qsTr("%1 个连接").arg(host.connections)
-                                                       : qsTr("未运行")
-                            typography: Typography.Caption
-                            color: host && host.running ? UiTokens.success : UiTokens.textSecondary
-                            wrapMode: Text.NoWrap
-                        }
-                        Button {
-                            text: qsTr("打开")
-                            implicitWidth: 72
-                            onClicked: page.hostOpenRequested()
-                        }
-                    }
-
-                    UiSettingRow {
                         title: qsTr("编码后端")
                         description: host && host.running ? qsTr("停止被控后可修改") : ""
 
@@ -848,7 +767,8 @@ Item {
                     }
 
                     UiSettingRow {
-                        title: qsTr("开机自动启动")
+                        title: qsTr("登录 Windows 后启动软件")
+                        description: qsTr("启动 Hrafnspan 并驻留托盘，默认开启本机被控")
                         divider: false
 
                         Switch {

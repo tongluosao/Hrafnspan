@@ -48,6 +48,11 @@ qt_add_executable(hrafnspan-shell
 )
 
 qt_add_resources(hrafnspan-shell brand_icon PREFIX "/brand" FILES hrafnspan.ico)
+qt_add_resources(hrafnspan-shell brand_svg
+    PREFIX "/brand"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/../../docs/branding"
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../docs/branding/hrafnspan.svg"
+)
 
 # qrcodegen.hpp 是按 "qrcodegen.hpp" 引用的（库内没有目录前缀），单独加一条搜索路径。
 target_include_directories(hrafnspan-shell PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/qrcodegen")

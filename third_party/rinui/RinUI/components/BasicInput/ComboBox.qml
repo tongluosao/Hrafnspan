@@ -19,6 +19,46 @@ ComboBox {
 
     padding: 0
 
+    // delegateModel otherwise instantiates Basic's system-palette delegate,
+    // which does not follow RinUI's independently selected theme.
+    delegate: ItemDelegate {
+        id: option
+        required property int index
+        width: root.width
+        implicitHeight: 40
+        leftPadding: 18
+        rightPadding: 14
+        text: root.textAt(index)
+        highlighted: menu.currentIndex === index
+        hoverEnabled: true
+        contentItem: Text {
+            text: option.text
+            color: option.enabled ? Theme.currentTheme.colors.textColor
+                                  : Theme.currentTheme.colors.textDisabledColor
+            typography: Typography.Body
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+            wrapMode: Text.NoWrap
+        }
+        background: Rectangle {
+            anchors.fill: parent
+            anchors.margins: 3
+            radius: Theme.currentTheme.appearance.buttonRadius
+            color: option.down ? Theme.currentTheme.colors.subtleTertiaryColor
+                 : option.highlighted || option.hovered || option.index === root.currentIndex
+                   ? Theme.currentTheme.colors.subtleSecondaryColor : "transparent"
+            Rectangle {
+                x: 3
+                anchors.verticalCenter: parent.verticalCenter
+                width: 3
+                height: 16
+                radius: 1.5
+                visible: option.index === root.currentIndex
+                color: Theme.currentTheme.colors.primaryColor
+            }
+        }
+    }
+
     // accessibility
     FocusIndicator {
         Indicator {
@@ -147,6 +187,7 @@ ComboBox {
 
         function handleItemSelected(index) {
             root.currentIndex = index
+            root.activated(index)
             return true
         }
         onItemSelected: (index) => handleItemSelected(index)

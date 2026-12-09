@@ -12,7 +12,7 @@ Item {
     // 账号设备：只带设备 id，由控制端用已保存的账号会话建连（服务端选路/下发中继）。
     signal accountConnectRequested(string deviceId, string name)
     signal forgetRequested(string address)
-    // 模式主按钮去向：配对打开发起连接浮层，账号模式切账号页。
+    // 手动配对始终可用；账号设备随登录状态自动显示。
     signal addDeviceRequested()
     signal accountRequested()
     // 连接码是文本（OR1-…）而非地址，外壳原样交给 ViewerBridge 展开地址与指纹。
@@ -23,7 +23,6 @@ Item {
     readonly property string discoveredRaw: viewer ? viewer.discoveredInfoList : ""
     readonly property string recentRaw: viewer ? viewer.recentInfoList : ""
     readonly property string activeAddr: viewer ? viewer.activeAddress : ""
-    property string connectionMode: "pair"
     readonly property bool accountSignedIn: (typeof account !== "undefined" && account) ? account.signedIn : false
 
     // 改名先写草稿 renameName，点「保存」才写回设备表。
@@ -427,8 +426,6 @@ Item {
                 width: parent.width
                 height: 72
                 radius: UiTokens.radiusCard
-                // 账号模式下此路径不是主入口，隐藏避免误以为要一起用。
-                visible: page.connectionMode !== "account"
                 color: UiTokens.surfaceAlt
                 border.width: 1
                 border.color: UiTokens.border

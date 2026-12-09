@@ -141,10 +141,6 @@ class ViewerBridge : public QObject
     Q_PROPERTY(QString lastErrorHint READ lastErrorHint NOTIFY lastErrorChanged)
     /// 控制端连不上、正在按退避重试：状态仍是 connecting，但界面必须摆出原因/下一步并标注「正在重试」，否则就是一个永远转圈的「连接中」。
     Q_PROPERTY(bool retrying READ retrying NOTIFY retryingChanged)
-    /// 连接模式：pair（手输地址/连接码）或 account（登录账号选设备），存 QSettings 的 connection/mode；切换不动身份文件与设备列表。
-    Q_PROPERTY(QString connectionMode READ connectionMode NOTIFY connectionModeChanged)
-    /// 会话进行中禁止切换：控制端进程在跑（连接中/已连接/回放）就锁住，判断直接绑 runningChanged。
-    Q_PROPERTY(bool connectionModeLocked READ connectionModeLocked NOTIFY runningChanged)
     /// 最近一次连接的完整计划（控制端 stderr 的 route_plan）与逐条尝试/失败摘要；IPC 状态行只有最终 route，没有这些过程。
     Q_PROPERTY(QString routePlanText READ routePlanText NOTIFY routeDetailChanged)
     Q_PROPERTY(QString routeTraceText READ routeTraceText NOTIFY routeDetailChanged)
@@ -220,8 +216,6 @@ public:
     QString routeLabel() const { return m_routeLabel; }
     QString lastErrorHint() const { return m_lastErrorHint; }
     bool retrying() const { return m_retrying; }
-    QString connectionMode() const { return m_connectionMode; }
-    bool connectionModeLocked() const { return running(); }
     QString routePlanText() const { return m_routePlan; }
     QString routeTraceText() const { return m_routeTrace; }
     // 只给 --print-connection-mode 的断言行用：已保存设备数、已记住路线的设备数。
@@ -239,8 +233,6 @@ public:
     bool scanning() const { return m_scanning; }
     bool autoScan() const { return m_autoScan; }
     Q_INVOKABLE void setAutoScan(bool on);
-    // 切换连接模式（pair|account）；返回 false 表示取值非法或会话进行中（自动化入口也走同一个方法）。
-    Q_INVOKABLE bool setConnectionMode(const QString &mode);
     Q_INVOKABLE bool setPresenceServiceUrl(const QString &value);
     bool uploadActive() const { return m_uploadActive; }
     QString uploadName() const { return m_uploadName; }
@@ -351,7 +343,6 @@ signals:
     void stateChanged();
     void sessionStageChanged();
     // 连接模式变了（设置页开关、或 --set-connection-mode 自动化入口）。
-    void connectionModeChanged();
     void statsChanged();
     void frameCountChanged();
     void runningChanged();
@@ -529,7 +520,6 @@ private:
     QString m_routeTrace;
     QStringList m_routeAttempts;
     // pair / account（QSettings connection/mode）。
-    QString m_connectionMode = QStringLiteral("pair");
     // 地址 → 上次成功走的路由枚举（devices/routes），只用于首页卡片展示。
     QHash<QString, QString> m_lastRoutes;
     // 本次会话是不是连接码拉起来的：码里没有明文地址，连上后要从 trust 清单补回来。

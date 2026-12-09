@@ -659,6 +659,7 @@ Item {
             if (viewer) viewer.followHostDisplayMode(output, width, height, refreshHz);
         }
         onRefreshRequested: if (viewer) viewer.requestKeyframe()
+        onDisconnectRequested: page.disconnectRequested()
     }
 
     // 失败项清单：file_done ok=false 的路径，供「重试失败项」再发一次。

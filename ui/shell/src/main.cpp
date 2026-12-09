@@ -331,31 +331,6 @@ int main(int argc, char *argv[])
     // 事件循环不转，singleShot 会被推迟，扫描本身是独立子进程、不依赖窗口建好，第一轮落在 0 s。
     if (app.arguments().contains(QStringLiteral("--auto-scan")))
         bridge.setAutoScan(true);
-    // 连接模式两个自动化入口都走与设置页同一个 Q_INVOKABLE：--connection-mode <m> 启动时设成该模式（截图/回归用），
-    // --set-connection-mode <m> 启动后切换一次、落盘、退出（verify-connection-mode.ps1 用）；两者都真的写进同一个设置项。
-    {
-        const QString modeArg = argValue(app.arguments(), QStringLiteral("--connection-mode"));
-        if (!modeArg.isEmpty() && !bridge.setConnectionMode(modeArg))
-            qWarning("connection mode: startup set failed value=%s", qPrintable(modeArg));
-        const QString switchArg = argValue(app.arguments(), QStringLiteral("--set-connection-mode"));
-        if (!switchArg.isEmpty()) {
-            QTimer::singleShot(250, &app, [&app, &bridge, switchArg]() {
-                const bool ok = bridge.setConnectionMode(switchArg);
-                // ASCII 断言行：脚本只看这一行，不用猜退出码含义。
-                qInfo("connection mode switch: %s result=%d", qPrintable(switchArg), ok ? 1 : 0);
-                QTimer::singleShot(200, &app, &QCoreApplication::quit);
-            });
-        }
-    }
-    // --print-connection-mode：重读落盘设置后报告模式、设备数、记住的路线数，然后退出。
-    if (app.arguments().contains(QStringLiteral("--print-connection-mode"))) {
-        QTimer::singleShot(250, &app, [&app, &bridge]() {
-            qInfo("connection mode report: mode=%s locked=%d devices=%d routes=%d",
-                  qPrintable(bridge.connectionMode()), bridge.connectionModeLocked() ? 1 : 0,
-                  bridge.savedDeviceCount(), bridge.savedRouteCount());
-            QCoreApplication::quit();
-        });
-    }
     // 共享内存直传默认关：4K 合成源上它把整帧 memcpy 换成 createTextureFromImage，后者自己也要拷像素进上传缓冲区，端到端没有净收益；
     // --zero-copy on 打开做对照，也是将来接真零拷贝的地基。
     const QString zeroCopyArg = argValue(app.arguments(), QStringLiteral("--zero-copy"));
@@ -387,7 +362,7 @@ int main(int argc, char *argv[])
         account.setIdentityPath(identityPath);
     engine.rootContext()->setContextProperty(QStringLiteral("account"), &account);
 
-    // 本机被控桥：与 viewer 桥并列，分别负责「连出去」与「被连进来」；被控进程只在用户打开开关时启动，默认关闭。
+    // 本机被控桥：与 viewer 桥并列，分别负责「连出去」与「被连进来」；软件启动时默认开启被控，用户可随时关闭。
     HostBridge host;
     host.setAgentPath(resolveAgentPath(app.arguments()));
     const auto syncHostAccount = [&host, &account] {

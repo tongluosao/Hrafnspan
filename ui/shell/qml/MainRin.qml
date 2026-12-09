@@ -35,8 +35,6 @@ QW.Window {
     property bool hostOpen: (typeof startupPage === "string" && startupPage === "host")
 
     // 会话/设置里的修改存在外壳上，切页不丢，连接时再带下去。
-    // connectionMode（pair / account）来自 ViewerBridge，切换即时生效。
-    readonly property string connectionMode: viewer ? viewer.connectionMode : "pair"
     property string codec: (viewer && viewer.lastCodec.length > 0) ? viewer.lastCodec : "h264"
     property int targetFps: viewer ? viewer.lastFps : 60
     property int maxKbps: viewer ? viewer.lastMaxKbps : 8000
@@ -54,7 +52,7 @@ QW.Window {
     readonly property bool startQuality: (typeof startupPage === "string" && startupPage === "quality")
 
     readonly property bool sessionActive: page === "session"
-    readonly property int titleBarHeight: root.sessionActive ? 0 : 48
+    readonly property int titleBarHeight: root.sessionActive && root.visibility === QW.Window.FullScreen ? 0 : 48
 
     // 换页：淡入 + 10px 上推，OutCubic 220ms。
     readonly property int pageFadeDuration: 220
@@ -75,6 +73,11 @@ QW.Window {
     function connectAccount(deviceId, name) {
         if (!viewer || !deviceId || deviceId.length === 0)
             return;
+        if (!account || !account.signedIn) {
+            root.page = "account";
+            root.showToast(qsTr("请先登录账号"));
+            return;
+        }
         root.page = "session";
         const quality = viewer.deviceQuality(deviceId);
         root.targetFps = quality.fps;
@@ -95,7 +98,7 @@ QW.Window {
             root.connectWithCode(startupLinkCode);
     }
 
-    // 切换编码 = 带新编码重连：控制端只在启动时读 --codec；会话页已冻结上一帧，不会黑屏。
+    // 编码切换由现有控制端进程重建会话，保留公网连接上下文。
     function switchCodec(c) {
         if (!c || c.length === 0 || c === root.codec)
             return;
@@ -133,7 +136,10 @@ QW.Window {
         // 拖动区放在最下层，按钮声明在后，点击先被按钮吃掉。
         MouseArea {
             anchors.fill: parent
-            onPressed: root.startSystemMove()
+            DragHandler {
+                target: null
+                onActiveChanged: if (active) root.startSystemMove()
+            }
             onDoubleClicked: {
                 if (root.visibility === 4)
                     root.showNormal();
@@ -148,18 +154,14 @@ QW.Window {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 10
 
-            Rectangle {
+            Image {
                 anchors.verticalCenter: parent.verticalCenter
-                width: 22
-                height: 22
-                radius: 6
-                color: Theme.currentTheme.colors.primaryColor
-                Icon {
-                    anchors.centerIn: parent
-                    size: 14
-                    name: "ic_fluent_video_20_regular"
-                    color: Theme.currentTheme.colors.textOnAccentColor
-                }
+                width: 26
+                height: 26
+                source: "qrc:/brand/hrafnspan.svg"
+                sourceSize: Qt.size(Math.ceil(width * root.screen.devicePixelRatio),
+                                    Math.ceil(height * root.screen.devicePixelRatio))
+                fillMode: Image.PreserveAspectFit
             }
 
             Column {
@@ -205,7 +207,6 @@ QW.Window {
             // 账号：跨网时无需连接码，与「添加设备」并列。
             Button {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: root.connectionMode !== "account"
                 text: qsTr("账号")
                 icon.name: "ic_fluent_person_20_regular"
                 implicitWidth: 96
@@ -282,7 +283,6 @@ QW.Window {
                 anchors.fill: parent
                 anchors.topMargin: root.titleBarHeight
                 visible: root.page === "home"
-                connectionMode: root.connectionMode
                 onConnectRequested: function (address, name) { root.connectTo(address, "") }
                 onAccountConnectRequested: function (deviceId, name) { root.connectAccount(deviceId, name) }
                 onForgetRequested: function (address) { if (viewer) viewer.forgetDevice(address); }
@@ -307,6 +307,7 @@ QW.Window {
             SessionPage {
                 id: sessionPage
                 anchors.fill: parent
+                anchors.topMargin: root.titleBarHeight
                 visible: root.sessionActive
                 fitMode: root.fitMode
                 targetFps: root.targetFps
@@ -384,20 +385,7 @@ QW.Window {
                 targetFps: root.targetFps
                 maxKbps: root.maxKbps
                 fitMode: root.fitMode
-                connectionMode: root.connectionMode
                 onBackRequested: root.page = "home"
-                onConnectionModeChosen: function (mode) {
-                    if (!viewer)
-                        return;
-                    // 会话进行中桥会拒绝切换（按钮同时禁用），这里再兜一句提示。
-                    if (!viewer.setConnectionMode(mode)) {
-                        root.showToast(qsTr("会话进行中不能切换连接模式：先断开当前会话"));
-                        return;
-                    }
-                    root.showToast(mode === "account"
-                                   ? qsTr("已切到账号模式：登录后选设备")
-                                   : qsTr("已切到配对模式：用地址或连接码"));
-                }
                 onCodecChosen: function (c) {
                     root.codec = c;
                     if (viewer) viewer.setDefaultCodec(c);

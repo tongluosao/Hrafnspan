@@ -8,7 +8,7 @@ class QMenu;
 class QQuickWindow;
 class HostBridge;
 
-// 托盘常驻：被控端在跑时关窗口只隐藏，真正退出必须走托盘「退出」。
+// 托盘常驻：关窗口只隐藏，与被控开关无关；真正退出走托盘「退出」。
 // 无托盘会话下不得拦截关闭，否则窗口没了、进程还在、没有入口能找回。
 class TrayController : public QObject
 {
@@ -21,7 +21,7 @@ public:
     // 无托盘会话（精简系统/组策略/CI）为 false，此时关窗口必须真退出。
     bool available() const;
 
-    // 把窗口纳入关闭拦截：点 X 时先问「被控端在跑吗」。
+    // 把窗口纳入关闭拦截：有托盘时点 X 只隐藏窗口。
     void attachWindow(QQuickWindow *window);
     // 自动化：--autostart-minimized 直接缩进托盘，不弹窗挡人。
     void setStartHidden(bool hidden);
@@ -42,7 +42,6 @@ private:
     void buildMenu();
     void syncHostAction();
     void hideToTray();
-    bool hostRunning() const;
 
     HostBridge *m_host = nullptr;
     QSystemTrayIcon *m_tray = nullptr;

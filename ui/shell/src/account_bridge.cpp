@@ -656,6 +656,10 @@ void AccountBridge::logout()
 
 void AccountBridge::activateDevice(int index)
 {
+    if (!signedIn()) {
+        setHint(tr("请先登录账号，再连接账号设备。"));
+        return;
+    }
     if (index < 0 || index >= m_devices.size()) {
         qWarning("account: activate index out of range index=%d count=%d", index, int(m_devices.size()));
         return;

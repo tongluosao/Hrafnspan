@@ -84,11 +84,6 @@ void TrayController::syncHostAction()
     m_hostAction->setToolTip(managed ? tr("由系统服务托管，页面开关不可用") : QString());
 }
 
-bool TrayController::hostRunning() const
-{
-    return m_host && m_host->running();
-}
-
 void TrayController::toggleHost()
 {
     if (!m_host)
@@ -157,10 +152,11 @@ void TrayController::hideToTray()
         m_window->hide();
     if (!m_hintShown) {
         m_hintShown = true;
+        qInfo("tray: hint shown");
         // 第一次必须说清「程序没关、还在托盘」，否则用户会重复点图标。
         m_tray->showMessage(
             tr("Hrafnspan 仍在运行"),
-            tr("被控端继续在后台等待连接。要真正退出，请右键托盘图标并选择「退出」。"),
+            tr("软件继续驻留托盘。要完全退出，请右键托盘图标并选择「退出」。"),
             QSystemTrayIcon::Information, 4000);
     }
 }
@@ -170,14 +166,14 @@ bool TrayController::eventFilter(QObject *watched, QEvent *event)
     if (event->type() != QEvent::Close || watched != m_window)
         return QObject::eventFilter(watched, event);
 
-    if (hostRunning() && available()) {
-        // 吃掉这次关闭：窗口收起来，被控端继续等着被连。
+    if (available()) {
+        // 窗口关闭与被控开关独立：只收起窗口，软件继续驻留托盘。
         event->ignore();
         hideToTray();
         return true;
     }
 
-    // 被控端没跑或无托盘：关窗口就是退出，不留无入口的进程。
+    // 系统不提供托盘时保留关闭出口，避免留下无法找回的进程。
     qInfo("tray: close quits");
     QCoreApplication::quit();
     return false;

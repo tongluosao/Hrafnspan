@@ -31,6 +31,7 @@ Rectangle {
     signal revokeRequested()
 
     signal closeRequested()
+    signal disconnectRequested()
     signal applyCodec(string codec)
     signal applyFps(int fps)
     signal applyKbps(int kbps)
@@ -56,9 +57,9 @@ Rectangle {
     height: parent ? parent.height : 600
     x: parent ? (open ? parent.width - width : parent.width) : 0
     visible: parent ? x < parent.width : false
-    color: "#1a1a1e"
+    color: Theme.currentTheme.colors.backgroundColor
     border.width: 1
-    border.color: "#26ffffff"
+    border.color: UiTokens.border
 
     Behavior on x {
         NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
@@ -453,8 +454,13 @@ Rectangle {
                 Button {
                     visible: drawer.confirmRevoke
                     width: parent.width
-                    text: qsTr("取消")
+                    text: qsTr("取消撤销")
                     onClicked: drawer.confirmRevoke = false
+                }
+                Button {
+                    width: parent.width
+                    text: qsTr("断开连接")
+                    onClicked: drawer.disconnectRequested()
                 }
             }
         }

@@ -215,6 +215,7 @@ function Set-PeSubsystemWindows([string]$path) {
 if ((Test-Path -LiteralPath $stage) -and -not $KeepStage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $stage = (Resolve-Path -LiteralPath $stage).Path
+$stagedExe = Join-Path $stage $ExeName
 
 Step '摆二进制与文档' {
     foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-relay.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
@@ -358,7 +359,6 @@ Step '部署 Qt 运行时' {
 }
 
 Step '核对 GUI 子系统（无控制台黑框）' {
-    $stagedExe = Join-Path $stage $ExeName
     $sub = Get-PeSubsystem $stagedExe
     if ($sub -eq 3) {
         Set-PeSubsystemWindows $stagedExe

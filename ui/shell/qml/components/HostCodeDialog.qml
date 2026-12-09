@@ -265,26 +265,33 @@ Item {
             }
 
             Row {
+                width: parent.width
                 spacing: UiTokens.space8
-                visible: !dialog.serviceManaged
                 Button {
+                    objectName: "manualConnectionButton"
+                    text: dialog.manualOpen ? qsTr("收起手动连接") : qsTr("手动连接")
+                    visible: !dialog.offlinePairing
+                    height: UiTokens.controlHeight
+                    implicitWidth: 144
+                    onClicked: dialog.manualOpen = !dialog.manualOpen
+                }
+                Button {
+                    objectName: "offlinePairingButton"
+                    visible: !dialog.serviceManaged
+                    height: UiTokens.controlHeight
+                    implicitWidth: 144
                     text: dialog.offlinePairing ? qsTr("重新生成跨网码") : qsTr("跨网配对")
                     enabled: host && host.connections === 0
                     onClicked: { offlineReply.text = ""; host.startOfflinePairing(); }
                 }
                 Button {
-                    visible: dialog.offlinePairing
+                    visible: dialog.offlinePairing && !dialog.serviceManaged
+                    height: UiTokens.controlHeight
+                    implicitWidth: 144
                     text: qsTr("返回普通连接")
                     enabled: host && host.connections === 0
                     onClicked: { offlineReply.text = ""; host.endOfflinePairing(); }
                 }
-            }
-
-            Button {
-                text: dialog.manualOpen ? qsTr("收起手动连接") : qsTr("手动连接")
-                visible: !dialog.offlinePairing
-                flat: true
-                onClicked: dialog.manualOpen = !dialog.manualOpen
             }
 
             Column {
@@ -449,25 +456,7 @@ Item {
                     onClicked: host.disconnectClient()
                 }
 
-                Switch {
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: host ? host.autostartEnabled : false
-                    primaryColor: UiTokens.accent
-                    checkedText: ""
-                    uncheckedText: ""
-                    onClicked: host.setAutostart(checked)
-                }
-
-                Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("开机自启")
-                    typography: Typography.Caption
-                    font.pixelSize: UiTokens.fontCaption
-                    color: UiTokens.textSecondary
-                    wrapMode: Text.NoWrap
-                }
-
-                Item { width: parent.width - 420; height: 1 }
+                Item { width: Math.max(0, parent.width - 124 - 80 - parent.spacing * 2); height: 1 }
 
                 Button {
                     text: qsTr("关闭")
