@@ -36,8 +36,8 @@ android {
         targetSdk = 37
         // ART 按 versionCode 判断是否需要重新编译 dex：同版本号覆盖安装时，
         // 旧的 vdex 会被继续复用，改了 native 方法签名的 Java 侧会「看起来没生效」。
-        versionCode = 46
-        versionName = "0.1.0"
+        versionCode = 47
+        versionName = "0.1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
 

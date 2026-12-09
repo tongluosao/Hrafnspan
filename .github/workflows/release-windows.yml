@@ -345,4 +345,4 @@ jobs:
             dist/installer-${{ env.version }}/hrafnspan-${{ env.version }}-setup-win64.exe
             dist/release-${{ env.version }}/hrafnspan-${{ env.version }}-android-arm64.apk
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          generate_release_notes: false
