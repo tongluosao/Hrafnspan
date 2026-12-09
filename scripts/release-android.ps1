@@ -3,7 +3,7 @@
 # 产出：android-release\Hrafnspan-<版本>-arm64.apk 与 .sha256。
 param(
     [string]$Version = "",
-    [string]$Sdk = "$env:LOCALAPPDATA\Android\Sdk",
+    [string]$Sdk = '',
     [string]$Jdk = $env:JAVA_HOME,
     [string]$Gradle = '',
     # target 目录默认走仓库内 target（CARGO_TARGET_DIR 已设置时优先）。
@@ -27,6 +27,12 @@ param(
     [switch]$SkipCargoCheck
 )
 $ErrorActionPreference = 'Stop'
+# CI 与命令行都通过 ANDROID_HOME 指定 SDK；没给 -Sdk 时按这个顺序回落。
+if (-not $Sdk) {
+    if ($env:ANDROID_HOME) { $Sdk = $env:ANDROID_HOME }
+    elseif ($env:ANDROID_SDK_ROOT) { $Sdk = $env:ANDROID_SDK_ROOT }
+    else { $Sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $androidDir = Join-Path $repo 'android'
 if (-not $Jdk) { throw '找不到 JDK：请设置 JAVA_HOME 指向 JDK 17+ 的安装目录（或用 -Jdk 传入）' }
@@ -183,7 +189,7 @@ if (-not $SkipPreflight) {
 
 if ($needsRust) {
     Step ('交叉编译 Rust 数据面：' + $reason) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $androidDir 'build-gradle.ps1') -BuildRust
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $androidDir 'build-gradle.ps1') -BuildRust -Sdk $Sdk
         if ($LASTEXITCODE -ne 0) { throw 'build-gradle.ps1 -BuildRust 失败' }
     }
     if (-not (Test-Path -LiteralPath $so)) { throw ('交叉编译后仍找不到 ' + $so) }

@@ -4,6 +4,9 @@ name: Release Windows
 #   1) 推送 v<版本> 标签（如 v0.1 或 v0.1.0）——版本号取自标签，并附到 GitHub Release；
 #   2) 手动 workflow_dispatch——可在 Run workflow 里填版本号，不带标签时用的是
 #      Cargo.toml 的版本，产物只作为 Actions artifact 保存。
+#
+# 拆成三个 job 并行跑：Rust 程序（最慢）、Qt 外壳（含 Qt 运行时部署）、打包发布。
+# 打包 job 不装 Qt：运行时由外壳 job 部署好随 artifact 传过来。
 on:
   workflow_dispatch:
     inputs:
@@ -23,10 +26,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: 构建安装版与便携版
+  rust:
+    name: 构建 Rust 程序
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -38,6 +41,48 @@ jobs:
 
       - name: 缓存 Rust 产物
         uses: Swatinem/rust-cache@v2
+
+      - name: 配置 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 关闭 Defender 实时扫描（加速编译）
+        shell: pwsh
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo")) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "跳过 $p：$($_.Exception.Message)" }
+          }
+
+      - name: 构建 Rust release
+        shell: pwsh
+        run: |
+          $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-relay', 'hrafnspan-service', 'hrafnspan-setup')
+          & cargo build --release ($pkgs | ForEach-Object { @('-p', $_) })
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
+
+      - name: 上传 Rust 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-bin
+          path: |
+            target/release/hrafnspan-agent.exe
+            target/release/hrafnspan-viewer.exe
+            target/release/hrafnspan-relay.exe
+            target/release/hrafnspan-service.exe
+            target/release/hrafnspan-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  ui:
+    name: 构建 Qt 外壳
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: 安装 Qt
         uses: jurplel/install-qt-action@v4
@@ -55,23 +100,169 @@ jobs:
 
       - name: 关闭 Defender 实时扫描（加速编译）
         shell: pwsh
-        # runner 上的实时扫描会显著拖慢 cargo/ninja 的大量小文件读写。
         run: |
-          foreach ($p in @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", 'C:\ProgramData\chocolatey')) {
+          foreach ($p in @($env:GITHUB_WORKSPACE)) {
             try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "跳过 $p：$($_.Exception.Message)" }
           }
 
-      - name: 安装 Ninja 与 Inno Setup
+      - name: 构建 Qt 外壳
         shell: pwsh
-        # 镜像里已带 ninja 时不再走 choco；Inno 没有预装才装，省掉一次包管理开销。
+        env:
+          QT_ROOT: ${{ env.QT_ROOT_DIR }}
+        run: ./scripts/build-ui.ps1 -BuildDir build/ui-release
+
+      - name: 部署 Qt 运行时
+        shell: pwsh
+        env:
+          QT_ROOT: ${{ env.QT_ROOT_DIR }}
+        # 打包 job 不装 Qt，所以运行时在这里部署好，随 artifact 传给打包 job。
         run: |
-          if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) { choco install ninja --no-progress -y }
+          $deploy = 'build/ui-release/deploy'
+          New-Item -ItemType Directory -Force -Path $deploy | Out-Null
+          Copy-Item -LiteralPath 'build/ui-release/bin/hrafnspan-shell.exe' -Destination (Join-Path $deploy 'Hrafnspan.exe') -Force
+          # RinUI 由 build-ui 的 POST_BUILD 复制到 bin\rinui，这里跟着外壳一起带走。
+          Copy-Item -LiteralPath 'build/ui-release/bin/rinui' -Destination (Join-Path $deploy 'rinui') -Recurse -Force
+          $wind = Join-Path $env:QT_ROOT 'bin\windeployqt.exe'
+          $exe = Join-Path $deploy 'Hrafnspan.exe'
+          & $wind $exe --no-translations --include-plugins qico --qmldir (Join-Path $PWD 'ui\shell\qml') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'windeployqt（外壳）失败' }
+          & $wind $exe --no-translations --qmldir (Join-Path $deploy 'rinui') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'windeployqt（RinUI 依赖）失败' }
+
+      - name: 上传外壳与 Qt 运行时
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-shell
+          path: |
+            build/ui-release/bin/hrafnspan-shell.exe
+            build/ui-release/deploy/**
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: 构建 Android APK
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 安装 Android NDK 与编译工具
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_HOME
+          if (-not $sdk) { $sdk = 'C:\Android\android-sdk' }
+          "ANDROID_HOME=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ANDROID_SDK_ROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $sm = Join-Path $sdk 'cmdline-tools\latest\bin\sdkmanager.bat'
+          if (-not (Test-Path -LiteralPath $sm)) {
+            # runner 没带 cmdline-tools 时自己下：NDK 与 cmake 只能经 sdkmanager 装。
+            $zip = Join-Path $env:RUNNER_TEMP 'cmdline-tools.zip'
+            Invoke-WebRequest -Uri 'https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip' -OutFile $zip
+            $unpack = Join-Path $env:RUNNER_TEMP 'cmdline-tools-unpack'
+            Expand-Archive -LiteralPath $zip -DestinationPath $unpack -Force
+            $dest = Join-Path $sdk 'cmdline-tools\latest'
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Copy-Item -Path (Join-Path $unpack 'cmdline-tools\*') -Destination $dest -Recurse -Force
+            $sm = Join-Path $dest 'bin\sdkmanager.bat'
+          }
+          if (-not (Test-Path -LiteralPath $sm)) { throw "找不到 sdkmanager：$sm" }
+          1..20 | ForEach-Object { 'y' } | & $sm --licenses | Out-Null
+          & $sm 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
+          if ($LASTEXITCODE -ne 0) { throw 'sdkmanager 安装 Android 组件失败' }
+
+      - name: 安装 Rust 与 Android 目标
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: 缓存 Rust 产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 准备 Gradle 9.9.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.2"
+
+      - name: 写入签名密钥
+        shell: pwsh
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        # 密钥只落在 runner 的临时目录，不进仓库、不进缓存。
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:KEYSTORE_BASE64)) { throw '缺少仓库 secret：ANDROID_KEYSTORE_BASE64' }
+          $path = Join-Path $env:RUNNER_TEMP 'hrafnspan-release.jks'
+          [System.IO.File]::WriteAllBytes($path, [System.Convert]::FromBase64String($env:KEYSTORE_BASE64))
+          "HRAFNSPAN_KEYSTORE=$path" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 构建并签名 APK
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if (-not $env:ANDROID_KEYSTORE_PASSWORD) { throw '缺少仓库 secret：ANDROID_KEYSTORE_PASSWORD' }
+          if (-not $env:ANDROID_KEY_ALIAS) { throw '缺少仓库 secret：ANDROID_KEY_ALIAS' }
+          ./scripts/release-android.ps1 -Sdk $env:ANDROID_HOME -Keystore $env:HRAFNSPAN_KEYSTORE `
+            -KeystorePassword $env:ANDROID_KEYSTORE_PASSWORD -KeyAlias $env:ANDROID_KEY_ALIAS `
+            -KeyPassword $env:ANDROID_KEY_PASSWORD -OutDir dist/android -SkipPreflight
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: |
+            dist/android/*.apk
+            dist/android/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: 打包与发布
+    needs: [rust, ui, android]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 下载 Rust 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-bin
+          path: target/release
+
+      - name: 下载外壳产物
+        uses: actions/download-artifact@v4
+        with:
+          name: ui-shell
+          path: build/ui-release
+
+      - name: 下载 Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: dist/android
+
+      - name: 安装 Inno Setup
+        shell: pwsh
+        run: |
           $iscc = @(Get-ChildItem 'C:\Program Files (x86)\Inno Setup*\ISCC.exe', 'C:\Program Files\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1)
           if (-not $iscc) { choco install innosetup --no-progress -y }
           $iscc = @(Get-ChildItem 'C:\Program Files (x86)\Inno Setup*\ISCC.exe', 'C:\Program Files\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1)
           if (-not $iscc) { throw '找不到 ISCC.exe' }
           "INNO_SETUP=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "ISCC = $($iscc.FullName)"
 
       - name: 确定版本号
         id: version
@@ -90,12 +281,20 @@ jobs:
           "version=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: 构建安装版与便携版
+      - name: 打包安装版与便携版
         shell: pwsh
-        env:
-          QT_ROOT: ${{ env.QT_ROOT_DIR }}
         run: |
-          ./scripts/release-windows.ps1 -Version $env:version -AllowNetwork -NoPdb
+          ./scripts/release-windows.ps1 -Version $env:version -SkipRust -SkipUi -PredeployedQt 'build\ui-release\deploy' -AllowNetwork -NoPdb
+
+      - name: 归置 Android APK
+        shell: pwsh
+        run: |
+          $ver = $env:version
+          $apk = @(Get-ChildItem -LiteralPath dist/android -Filter '*.apk' | Select-Object -First 1)
+          if (-not $apk) { throw '没有拿到 Android APK' }
+          $dest = "dist/release-$ver/hrafnspan-$ver-android-arm64.apk"
+          Copy-Item -LiteralPath $apk.FullName -Destination $dest -Force
+          Write-Host "APK：$dest"
 
       - name: 生成校验和
         shell: pwsh
@@ -103,7 +302,8 @@ jobs:
           $ver = $env:version
           $files = @(
             "dist/release-$ver/hrafnspan-$ver-portable-win64.zip",
-            "dist/installer-$ver/hrafnspan-$ver-setup-win64.exe"
+            "dist/installer-$ver/hrafnspan-$ver-setup-win64.exe",
+            "dist/release-$ver/hrafnspan-$ver-android-arm64.apk"
           )
           $lines = foreach ($f in $files) {
             if (-not (Test-Path -LiteralPath $f)) { throw "缺少产物：$f" }
@@ -143,5 +343,6 @@ jobs:
           files: |
             dist/release-${{ env.version }}/hrafnspan-${{ env.version }}-portable-win64.zip
             dist/installer-${{ env.version }}/hrafnspan-${{ env.version }}-setup-win64.exe
+            dist/release-${{ env.version }}/hrafnspan-${{ env.version }}-android-arm64.apk
             dist/SHA256SUMS.txt
           generate_release_notes: true

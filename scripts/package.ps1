@@ -179,7 +179,7 @@ Step "部署 Qt 运行时" {
     )
     & $wind @deployRinui | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "windeployqt（RinUI 依赖）失败" }
-    $redist = @(Get-ChildItem -Path "G:\visual studio\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue)
+    $redist = @(Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue)
     $crt = if ($redist.Count -gt 0) { $redist[-1] } else { $null }
     if ($null -eq $crt) {
         $redist = @(Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue)

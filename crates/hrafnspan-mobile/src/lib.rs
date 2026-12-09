@@ -1258,6 +1258,7 @@ pub extern "C" fn orm_init_log(dir: *const c_char) -> c_int {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(true)
+            .with_ansi(false)
             .with_writer(move || sink.clone())
             .try_init();
     });

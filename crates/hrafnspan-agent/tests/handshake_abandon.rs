@@ -270,6 +270,18 @@ fn has_stage_timeout(log: &str, stage: &str) -> bool {
     })
 }
 
+/// 轮询等某条日志出现（上限 secs 秒）：CI 的 2 vCPU runner 上读超时可能晚于固定 sleep 才落盘。
+async fn wait_log<F: Fn(&str) -> bool>(agent: &mut Agent, secs: u64, pred: F) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let log = agent.log_text();
+        if pred(&log) || Instant::now() >= deadline {
+            return log;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// 只发一个字节的慢速客户端不能长期占住会话槽位。
 /// TLS 首字节探测 5 秒只处理「一个字节都不发」的对端；半帧客户端落在应用层 Hello 的 10 秒读超时上。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -294,7 +306,10 @@ async fn silent_client_is_dropped_and_agent_keeps_serving() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     agent.assert_alive("只发一个字节的慢速客户端持住 12 秒");
 
-    let log = agent.log_text();
+    let log = wait_log(&mut agent, 30, |log| {
+        log.contains("等待对端首字节超时") && has_stage_timeout(log, "hello")
+    })
+    .await;
     assert!(
         log.contains("等待对端首字节超时"),
         "一个字节都不发的对端应当死在 TLS 首字节探测（5 秒）上。日志：\n{log}"
@@ -355,7 +370,7 @@ async fn hello_then_hold_times_out_start_stream() {
     tokio::time::sleep(Duration::from_secs(12)).await;
     agent.assert_alive("HelloAck 后不发 StartStream 持住 12 秒");
 
-    let log = agent.log_text();
+    let log = wait_log(&mut agent, 30, |log| has_stage_timeout(log, "start_stream")).await;
     assert!(
         has_stage_timeout(&log, "start_stream"),
         "赖在 StartStream 之前的对端必须留下 handshake_abandoned(stage=start_stream, reason=timeout)。日志：\n{log}"

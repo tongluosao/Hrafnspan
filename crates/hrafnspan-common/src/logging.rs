@@ -2,6 +2,7 @@
 //!
 //! 环境变量 HRAFNSPAN_LOG 控制过滤器（默认 info）；输出到 stderr 避免污染 stdout 上的结构化数据；只允许初始化一次。
 
+use std::io::IsTerminal;
 use std::sync::Once;
 
 use tracing_subscriber::EnvFilter;
@@ -39,10 +40,12 @@ pub fn init_logging_to_file(app: &str) -> Option<std::path::PathBuf> {
         let filter =
             EnvFilter::try_from_env("HRAFNSPAN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
         let writer = shared;
+        // 文件日志不带颜色：转存、grep、CI 里读的都是纯文本。
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(true)
             .with_thread_ids(true)
+            .with_ansi(false)
             .with_writer(move || writer.clone())
             .try_init();
     });
@@ -99,10 +102,12 @@ pub fn init_logging() {
     INIT.call_once(|| {
         let filter =
             EnvFilter::try_from_env("HRAFNSPAN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+        // 只在 stderr 真的是终端时才上色：重定向到文件或 CI 捕获时保持纯文本。
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_target(true)
             .with_thread_ids(true)
+            .with_ansi(std::io::stderr().is_terminal())
             .with_writer(std::io::stderr)
             .try_init();
     });
