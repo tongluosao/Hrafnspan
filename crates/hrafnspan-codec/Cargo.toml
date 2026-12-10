@@ -13,6 +13,7 @@ hrafnspan-proto = { workspace = true }
 # 硬编解码（Media Foundation / NVENC）只有 Windows 版；移动端的解码在 MediaCodec 里，
 # 这里只需要 raw 与透传，所以把这套绑定限定在 Windows 目标上。
 [target.'cfg(windows)'.dependencies]
+rayon = "1.11"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

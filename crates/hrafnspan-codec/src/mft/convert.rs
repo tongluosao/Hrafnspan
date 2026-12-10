@@ -8,6 +8,23 @@ use windows::Win32::Media::MediaFoundation::{
 
 use std::ptr;
 
+// Reuse workers across frames: creating/joining OS threads on every frame
+// adds scheduler jitter precisely when the machine is under contention.
+fn conversion_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("color-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 /// 解码器可输出的 YUV 布局。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum YuvFormat {
@@ -145,7 +162,7 @@ pub(crate) fn bgra_to_nv12_into(
     debug_assert!(dst.len() >= y_size + y_size / 2);
     let rows = height & !1;
     let threads = convert_threads(width, height);
-    if threads <= 1 || rows < 2 {
+    if threads <= 1 || rows < 2 || conversion_pool().is_none() {
         let (y_plane, uv_plane) = dst.split_at_mut(y_size);
         bgra_to_nv12_rows(bgra, stride, width, 0, rows, y_plane, uv_plane);
         return;
@@ -154,13 +171,13 @@ pub(crate) fn bgra_to_nv12_into(
     let band = ((rows.div_ceil(threads) + 1) & !1).clamp(2, rows);
     let (y_plane, uv_plane) = dst.split_at_mut(y_size);
     let mut row = 0usize;
-    std::thread::scope(|scope| {
+    conversion_pool().unwrap().scope(|scope| {
         let y_bands = y_plane.chunks_mut(band * width);
         let uv_bands = uv_plane.chunks_mut(band / 2 * width);
         for (y_band, uv_band) in y_bands.zip(uv_bands) {
             let start = row;
             let end = (row + band).min(rows);
-            scope.spawn(move || {
+            scope.spawn(move |_| {
                 bgra_to_nv12_rows(bgra, stride, width, start, end, y_band, uv_band);
             });
             row += band;
@@ -578,7 +595,7 @@ pub(crate) unsafe fn nv12_to_bgra_into(
     let stream = width.is_multiple_of(4) && (out.as_ptr() as usize).is_multiple_of(16);
     let threads = nv12_convert_threads(width, height);
     // 小画面/行数太少时线程调度比转换本身贵。
-    if threads <= 1 || height < 128 {
+    if threads <= 1 || height < 128 || conversion_pool().is_none() {
         nv12_rows(luma, chroma, pitch, width, 0, height, out, stream);
         #[cfg(target_arch = "x86_64")]
         core::arch::x86_64::_mm_sfence();
@@ -588,11 +605,11 @@ pub(crate) unsafe fn nv12_to_bgra_into(
     // 裸指针不是 Send：转成地址交给线程，在闭包里再换回来。
     let luma_addr = luma as usize;
     let chroma_addr = chroma as usize;
-    std::thread::scope(|scope| {
+    conversion_pool().unwrap().scope(|scope| {
         for (index, chunk) in out.chunks_mut(band * width * 4).enumerate() {
             let start = index * band;
             let end = (start + band).min(height);
-            scope.spawn(move || {
+            scope.spawn(move |_| {
                 // SAFETY: 每个线程只写自己那一段 out（chunk 与行区间一一对应），
                 // 两个源平面只读，跨线程共享是安全的。
                 unsafe {

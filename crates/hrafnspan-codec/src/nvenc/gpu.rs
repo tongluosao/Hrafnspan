@@ -327,7 +327,11 @@ impl GpuConverter {
         };
         // SAFETY: stream 刚构造完，ManuallyDrop 里的引用还没有被释放过。
         unsafe { core::mem::ManuallyDrop::drop(&mut stream.pInputSurface) };
-        result.map_err(|e| ffi("VideoProcessorBlt", e))
+        result.map_err(|e| ffi("VideoProcessorBlt", e))?;
+        // Submit the conversion before NVENC maps its output, including on a
+        // static desktop where no subsequent capture will flush the context.
+        unsafe { self.context.Flush() };
+        Ok(())
     }
 
     /// 转换结果纹理的 ID3D11Texture2D*（注册给 NVENC 的就是它）。
