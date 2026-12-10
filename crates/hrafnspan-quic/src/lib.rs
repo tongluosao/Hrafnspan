@@ -91,8 +91,8 @@ fn transport_config(cc: Congestion) -> Arc<quinn::TransportConfig> {
             .try_into()
             .expect("30 秒一定在 QUIC 空闲超时允许范围内"),
     ));
-    // 视频是突发流量：给 datagram 留足够大的缓冲，避免一帧就被判「队列满」而整体丢弃。
-    tc.datagram_send_buffer_size(2 * 1024 * 1024);
+    // 视频是突发流量：给 datagram 留适度缓冲（512 KiB），避免弱网下队列积压出数百毫秒旧包。
+    tc.datagram_send_buffer_size(512 * 1024);
     // 接收侧按「最坏的一段空窗」算而不是平均码率：启动时解码器初始化（4K 硬解几百毫秒）与单帧解码期间都没人 read_datagram，20 Mbps 下 8 MB ≈ 3.2 秒，足够覆盖启动空窗与一次卡顿。
     tc.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
     // 拥塞控制算法要在这里定，不能等到连接建立：quinn 在建连接时就把工厂取走了。
@@ -331,7 +331,7 @@ pub async fn send_video_frame_paced(
     let packets = build_datagrams(frame_id, capture_ts_us, meta, payload, fec_group)?;
     for packet in &packets {
         let wait = pacer.reserve(packet.len(), std::time::Instant::now());
-        if !wait.is_zero() {
+        if wait >= Duration::from_millis(1) {
             tokio::time::sleep(wait).await;
         }
         conn.send_datagram(Bytes::from(packet.clone()))

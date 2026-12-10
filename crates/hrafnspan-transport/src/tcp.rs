@@ -216,6 +216,68 @@ where
         msg.map_err(TransportError::Proto)
     }
 
+    /// Non-blocking poll for an already-buffered / kernel-ready message.
+    /// Returns `Ok(None)` immediately on `Poll::Pending` while preserving partial frame progress.
+    pub fn try_recv(&mut self) -> Result<Option<Message>, TransportError> {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        while self.head_filled < self.head.len() {
+            let mut rb = tokio::io::ReadBuf::new(&mut self.head[self.head_filled..]);
+            match std::pin::Pin::new(&mut self.half).poll_read(&mut cx, &mut rb) {
+                Poll::Pending => return Ok(None),
+                Poll::Ready(Err(e)) => return Err(e.into()),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Err(unexpected_eof());
+                    }
+                    self.head_filled += n;
+                }
+            }
+        }
+
+        if self.kind.is_none() {
+            let len = u32::from_be_bytes([self.head[0], self.head[1], self.head[2], self.head[3]]);
+            if len > MAX_PAYLOAD_LEN {
+                self.reset_frame();
+                return Err(TransportError::Proto(ProtoError::InvalidLength(len)));
+            }
+            match MessageKind::from_u8(self.head[4]) {
+                Ok(kind) => {
+                    self.kind = Some(kind);
+                    self.buf.resize(len as usize, 0);
+                    self.payload_filled = 0;
+                }
+                Err(e) => {
+                    self.reset_frame();
+                    return Err(TransportError::Proto(e));
+                }
+            }
+        }
+
+        let kind = self.kind.expect("kind initialized above");
+        while self.payload_filled < self.buf.len() {
+            let mut rb = tokio::io::ReadBuf::new(&mut self.buf[self.payload_filled..]);
+            match std::pin::Pin::new(&mut self.half).poll_read(&mut cx, &mut rb) {
+                Poll::Pending => return Ok(None),
+                Poll::Ready(Err(e)) => return Err(e.into()),
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Err(unexpected_eof());
+                    }
+                    self.payload_filled += n;
+                }
+            }
+        }
+
+        let msg = Message::from_payload(kind, &self.buf[..]);
+        self.reset_frame();
+        msg.map(Some).map_err(TransportError::Proto)
+    }
+
     /// 一条消息读完（或判定损坏）后清状态，准备读下一条。
     fn reset_frame(&mut self) {
         self.head = [0u8; LEN_PREFIX + 1];
@@ -234,6 +296,19 @@ where
         self.finish_pending().await?;
         let bytes = msg.to_bytes()?;
         self.pending.extend_from_slice(&bytes);
+        self.finish_pending().await
+    }
+
+    /// Serialize and flush a batch of messages in a single contiguous stream write.
+    pub async fn send_batch(&mut self, msgs: &[Message]) -> Result<(), TransportError> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        self.finish_pending().await?;
+        for msg in msgs {
+            let bytes = msg.to_bytes()?;
+            self.pending.extend_from_slice(&bytes);
+        }
         self.finish_pending().await
     }
 
@@ -491,5 +566,44 @@ mod tests {
         assert!(matches!(s.recv().await.unwrap(), Message::Input(_)));
         assert!(matches!(s.recv().await.unwrap(), Message::Stats(_)));
         assert_eq!(s.recv().await.unwrap(), Message::Bye);
+    }
+
+    #[tokio::test]
+    async fn send_batch_and_try_recv_roundtrip_and_partial() {
+        let (c, s) = pair().await;
+        let (_cr, mut cw) = c.split();
+        let (mut sr, _sw) = s.split();
+        assert_eq!(sr.try_recv().unwrap(), None);
+
+        let msgs = vec![
+            Message::Input(InputEvent::MouseMove { x: 12, y: 34 }),
+            Message::Input(InputEvent::MouseButtonDown {
+                button: 0,
+                x: 12,
+                y: 34,
+            }),
+            Message::Ping(77),
+        ];
+        cw.send_batch(&msgs).await.unwrap();
+        // Give loopback kernel socket a brief moment so all bytes are readable for non-blocking poll.
+        tokio::task::yield_now().await;
+
+        let mut got = Vec::new();
+        while got.len() < msgs.len() {
+            match sr.try_recv().unwrap() {
+                Some(m) => got.push(m),
+                None => got.push(sr.recv().await.unwrap()),
+            }
+        }
+        assert_eq!(got, msgs);
+        assert_eq!(sr.try_recv().unwrap(), None);
+
+        // Partial frame in try_recv must be preserved for subsequent recv().await.
+        let full = Message::Ping(99).to_bytes().unwrap();
+        cw.half.write_all(&full[..3]).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(sr.try_recv().unwrap(), None);
+        cw.half.write_all(&full[3..]).await.unwrap();
+        assert_eq!(sr.recv().await.unwrap(), Message::Ping(99));
     }
 }

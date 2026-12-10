@@ -4,7 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+mod priority;
 pub mod tcp;
+pub use priority::PriorityWriter;
 
 use hrafnspan_proto::ProtoError;
 
