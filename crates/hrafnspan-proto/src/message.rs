@@ -642,6 +642,105 @@ pub enum InputEvent {
     },
 }
 
+/// Append `next` to `out`, coalescing consecutive movable/additive events in place
+/// while treating button, key, and phase transitions as strict ordering barriers.
+pub fn push_coalesced_input(out: &mut Vec<InputEvent>, next: InputEvent) {
+    if let Some(last) = out.last_mut() {
+        match (last, &next) {
+            (InputEvent::MouseMove { x: px, y: py }, InputEvent::MouseMove { x, y }) => {
+                *px = *x;
+                *py = *y;
+                return;
+            }
+            (
+                InputEvent::MouseMoveRelative { dx: pdx, dy: pdy },
+                InputEvent::MouseMoveRelative { dx, dy },
+            ) => {
+                if let (Some(ndx), Some(ndy)) = (pdx.checked_add(*dx), pdy.checked_add(*dy)) {
+                    if (-MAX_RELATIVE_DELTA..=MAX_RELATIVE_DELTA).contains(&ndx)
+                        && (-MAX_RELATIVE_DELTA..=MAX_RELATIVE_DELTA).contains(&ndy)
+                    {
+                        *pdx = ndx;
+                        *pdy = ndy;
+                        return;
+                    }
+                }
+            }
+            (
+                InputEvent::Wheel {
+                    delta: pd,
+                    x: px,
+                    y: py,
+                },
+                InputEvent::Wheel { delta, x, y },
+            ) if *px == *x && *py == *y => {
+                if let Some(sum) = pd.checked_add(*delta) {
+                    if sum != 0 {
+                        *pd = sum;
+                        return;
+                    }
+                }
+            }
+            (
+                InputEvent::Touch {
+                    phase: TouchPhase::Move,
+                    points: pp,
+                },
+                InputEvent::Touch {
+                    phase: TouchPhase::Move,
+                    points,
+                },
+            ) if pp.iter().map(|p| p.id).eq(points.iter().map(|p| p.id)) => {
+                *pp = points.clone();
+                return;
+            }
+            (
+                InputEvent::Pen {
+                    phase: PenPhase::Move,
+                    flags: pf,
+                    x: px,
+                    y: py,
+                    pressure: ppr,
+                    tilt_x: ptx,
+                    tilt_y: pty,
+                    rotation: prot,
+                },
+                InputEvent::Pen {
+                    phase: PenPhase::Move,
+                    flags,
+                    x,
+                    y,
+                    pressure,
+                    tilt_x,
+                    tilt_y,
+                    rotation,
+                },
+            ) if *pf == *flags => {
+                *px = *x;
+                *py = *y;
+                *ppr = *pressure;
+                *ptx = *tilt_x;
+                *pty = *tilt_y;
+                *prot = *rotation;
+                return;
+            }
+            _ => {}
+        }
+    }
+    out.push(next);
+}
+
+/// Coalesce a sequence of `InputEvent`s while preserving click/drag/key ordering semantics.
+pub fn coalesce_input_events(events: impl IntoIterator<Item = InputEvent>) -> Vec<InputEvent> {
+    let iter = events.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower.min(64));
+    for ev in iter {
+        push_coalesced_input(&mut out, ev);
+    }
+    out
+}
+
 /// 剪贴板文本更新。双向消息，谁本地剪贴板变了谁发。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardUpdate {
@@ -3689,5 +3788,257 @@ mod tests {
                 "编码前就要拦住: {dir}"
             );
         }
+    }
+
+    #[test]
+    fn coalescing_preserves_incompatible_contacts_and_extreme_relative_deltas() {
+        let relative = vec![
+            InputEvent::MouseMoveRelative {
+                dx: i32::MIN,
+                dy: 0,
+            },
+            InputEvent::MouseMoveRelative { dx: 0, dy: 1 },
+        ];
+        assert_eq!(coalesce_input_events(relative.clone()), relative);
+        let contacts: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|id| InputEvent::Touch {
+                phase: TouchPhase::Move,
+                points: vec![TouchPoint {
+                    id,
+                    x: 10,
+                    y: 20,
+                    radius_x: 0,
+                    radius_y: 0,
+                }],
+            })
+            .collect();
+        assert_eq!(coalesce_input_events(contacts.clone()), contacts);
+    }
+
+    #[test]
+    fn coalesce_input_events_preserves_semantics() {
+        // 1. Consecutive MouseMove collapses to latest, while button edges act as barriers.
+        let drag = coalesce_input_events([
+            InputEvent::MouseMove { x: 10, y: 10 },
+            InputEvent::MouseMove { x: 20, y: 20 },
+            InputEvent::MouseButtonDown {
+                button: 0,
+                x: 20,
+                y: 20,
+            },
+            InputEvent::MouseMove { x: 30, y: 30 },
+            InputEvent::MouseMove { x: 40, y: 40 },
+            InputEvent::MouseMove { x: 100, y: 120 },
+            InputEvent::MouseButtonUp {
+                button: 0,
+                x: 100,
+                y: 120,
+            },
+        ]);
+        assert_eq!(
+            drag,
+            vec![
+                InputEvent::MouseMove { x: 20, y: 20 },
+                InputEvent::MouseButtonDown {
+                    button: 0,
+                    x: 20,
+                    y: 20,
+                },
+                InputEvent::MouseMove { x: 100, y: 120 },
+                InputEvent::MouseButtonUp {
+                    button: 0,
+                    x: 100,
+                    y: 120,
+                },
+            ]
+        );
+
+        // 2. Relative moves sum up to MAX_RELATIVE_DELTA, then start a new event.
+        let rel = coalesce_input_events([
+            InputEvent::MouseMoveRelative { dx: 3000, dy: -100 },
+            InputEvent::MouseMoveRelative { dx: 1096, dy: 50 },
+            InputEvent::MouseMoveRelative { dx: 1, dy: 10 },
+        ]);
+        assert_eq!(
+            rel,
+            vec![
+                InputEvent::MouseMoveRelative {
+                    dx: MAX_RELATIVE_DELTA,
+                    dy: -50
+                },
+                InputEvent::MouseMoveRelative { dx: 1, dy: 10 },
+            ]
+        );
+
+        // 3. Wheel merges at same (x, y) when sum != 0 and no i16 overflow; separate (x, y) stays distinct.
+        let wheel = coalesce_input_events([
+            InputEvent::Wheel {
+                delta: 120,
+                x: 10,
+                y: 20,
+            },
+            InputEvent::Wheel {
+                delta: 120,
+                x: 10,
+                y: 20,
+            },
+            InputEvent::Wheel {
+                delta: i16::MAX,
+                x: 11,
+                y: 20,
+            },
+            InputEvent::Wheel {
+                delta: 120,
+                x: 11,
+                y: 20,
+            },
+        ]);
+        assert_eq!(
+            wheel,
+            vec![
+                InputEvent::Wheel {
+                    delta: 240,
+                    x: 10,
+                    y: 20,
+                },
+                InputEvent::Wheel {
+                    delta: i16::MAX,
+                    x: 11,
+                    y: 20,
+                },
+                InputEvent::Wheel {
+                    delta: 120,
+                    x: 11,
+                    y: 20,
+                },
+            ]
+        );
+
+        // 4. Touch::Move collapses while Start/End/Cancel remain barriers.
+        let p1 = TouchPoint {
+            id: 1,
+            x: 10,
+            y: 10,
+            radius_x: 2,
+            radius_y: 2,
+        };
+        let p2 = TouchPoint {
+            id: 1,
+            x: 50,
+            y: 60,
+            radius_x: 3,
+            radius_y: 3,
+        };
+        let p3 = TouchPoint {
+            id: 1,
+            x: 80,
+            y: 90,
+            radius_x: 3,
+            radius_y: 3,
+        };
+        let touch = coalesce_input_events([
+            InputEvent::Touch {
+                phase: TouchPhase::Start,
+                points: vec![p1],
+            },
+            InputEvent::Touch {
+                phase: TouchPhase::Move,
+                points: vec![p2],
+            },
+            InputEvent::Touch {
+                phase: TouchPhase::Move,
+                points: vec![p3],
+            },
+            InputEvent::Touch {
+                phase: TouchPhase::End,
+                points: vec![],
+            },
+        ]);
+        assert_eq!(
+            touch,
+            vec![
+                InputEvent::Touch {
+                    phase: TouchPhase::Start,
+                    points: vec![p1],
+                },
+                InputEvent::Touch {
+                    phase: TouchPhase::Move,
+                    points: vec![p3],
+                },
+                InputEvent::Touch {
+                    phase: TouchPhase::End,
+                    points: vec![],
+                },
+            ]
+        );
+
+        // 5. Pen::Move collapses only when flags match; Down/Up and Keys are never dropped.
+        let pen = coalesce_input_events([
+            InputEvent::Pen {
+                phase: PenPhase::Down,
+                x: 1,
+                y: 2,
+                pressure: 100,
+                tilt_x: 0,
+                tilt_y: 0,
+                rotation: 0,
+                flags: 0,
+            },
+            InputEvent::Pen {
+                phase: PenPhase::Move,
+                x: 5,
+                y: 6,
+                pressure: 200,
+                tilt_x: 1,
+                tilt_y: 2,
+                rotation: 3,
+                flags: 0,
+            },
+            InputEvent::Pen {
+                phase: PenPhase::Move,
+                x: 15,
+                y: 16,
+                pressure: 300,
+                tilt_x: 4,
+                tilt_y: 5,
+                rotation: 6,
+                flags: 0,
+            },
+            InputEvent::Pen {
+                phase: PenPhase::Move,
+                x: 17,
+                y: 18,
+                pressure: 310,
+                tilt_x: 4,
+                tilt_y: 5,
+                rotation: 6,
+                flags: PEN_FLAG_BARREL,
+            },
+            InputEvent::KeyDown {
+                vk: 0x41,
+                scan: 0x1E,
+                extended: false,
+            },
+            InputEvent::KeyUp {
+                vk: 0x41,
+                scan: 0x1E,
+                extended: false,
+            },
+        ]);
+        assert_eq!(pen.len(), 5);
+        assert_eq!(
+            pen[1],
+            InputEvent::Pen {
+                phase: PenPhase::Move,
+                x: 15,
+                y: 16,
+                pressure: 300,
+                tilt_x: 4,
+                tilt_y: 5,
+                rotation: 6,
+                flags: 0,
+            }
+        );
     }
 }

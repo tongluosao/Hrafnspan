@@ -17,6 +17,7 @@ pub mod service;
 pub mod video;
 
 pub use error::ProtoError;
+pub use message::{coalesce_input_events, push_coalesced_input};
 pub use message::{
     Argon2Wire, AudioFormat, AudioFrame, AuthChallenge, AuthResponse, AuthResult, ClipboardFiles,
     ClipboardImage, ClipboardUpdate, CodecId, CrashReport, CursorAnim, CursorShape, CursorUpdate,
