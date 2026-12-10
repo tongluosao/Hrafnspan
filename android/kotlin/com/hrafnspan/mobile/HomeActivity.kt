@@ -143,6 +143,7 @@ class HomeActivity : ComponentActivity() {
                             accountDevices = accountDevices,
                             theme = themeMode,
                             refreshTick = resumeTick,
+                            isForeground = isForeground,
                             onTheme = { themeMode = it },
                             onStartSession = ::startSession,
                             onScanCode = ::startFromLinkCode,
@@ -246,6 +247,7 @@ private fun HomeScreen(
     theme: String,
     // 每次回前台递增：设备列表据此重探在线状态。
     refreshTick: Int,
+    isForeground: Boolean,
     onTheme: (String) -> Unit,
     onStartSession: (SessionRequest) -> Unit,
     onScanCode: (String, String?) -> Unit,
