@@ -80,6 +80,13 @@ pub enum Input {
     Key { vk: u16, down: bool },
     /// 一段文本（逐 UTF-16 码点走 KEYEVENTF_UNICODE）。
     Text(String),
+    /// Physical keyboard event, preserving extended/scancode semantics.
+    KeyScan {
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        down: bool,
+    },
 }
 
 /// agent → 助手。

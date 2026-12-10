@@ -223,6 +223,27 @@ fn send(inputs: &[INPUT]) -> Result<()> {
 pub fn play(items: &[Input], width: u32, height: u32) -> Result<()> {
     for item in items {
         match item {
+            Input::KeyScan {
+                vk,
+                scan,
+                extended,
+                down,
+            } => {
+                let event = if *down {
+                    hrafnspan_proto::InputEvent::KeyDown {
+                        vk: *vk,
+                        scan: *scan,
+                        extended: *extended,
+                    }
+                } else {
+                    hrafnspan_proto::InputEvent::KeyUp {
+                        vk: *vk,
+                        scan: *scan,
+                        extended: *extended,
+                    }
+                };
+                hrafnspan_input::create()?.inject(&event)?;
+            }
             Input::MoveAbs { x, y } => {
                 let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
                 send(&[mouse_input(
@@ -260,9 +281,7 @@ pub fn play(items: &[Input], width: u32, height: u32) -> Result<()> {
                 send(&batch)?;
             }
         }
-        // 事件之间留间隔：按下/抬起贴太紧时某些窗口会把两次输入合并成一次，
-        // 与 click() 里的间隔同理。
-        std::thread::sleep(Duration::from_millis(8));
+        // SendInput preserves ordering; per-event sleeps accumulate pointer latency.
     }
     Ok(())
 }

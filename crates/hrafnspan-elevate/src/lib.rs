@@ -8,6 +8,7 @@
 
 pub mod ctl;
 pub mod desk;
+pub mod desktop_input;
 pub mod episode;
 pub mod feed;
 pub mod helper;

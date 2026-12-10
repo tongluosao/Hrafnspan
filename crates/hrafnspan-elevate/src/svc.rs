@@ -175,7 +175,7 @@ pub fn start() -> Result<()> {
     start_service(SERVICE_NAME)
 }
 
-fn start_service(name: &str) -> Result<()> {
+pub fn start_service(name: &str) -> Result<()> {
     // SAFETY: SCM/服务句柄成对关闭；HSTRING 在调用期间有效。
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
@@ -241,16 +241,25 @@ fn send_mtt_control(name: &str, enabled: bool) -> Result<()> {
 
 /// 注销服务。服务不存在视为成功（卸载要能重复执行）。
 pub fn uninstall() -> Result<()> {
+    stop_elevation_service()?;
     uninstall_service(SERVICE_NAME)
 }
 
+pub fn stop_elevation_service() -> Result<()> {
+    stop_service(SERVICE_NAME)
+}
+
 pub fn stop_vdd_service() -> Result<()> {
+    stop_service(VDD_SERVICE_NAME)
+}
+
+fn stop_service(name: &str) -> Result<()> {
     // SAFETY: local SCM handles are closed by their wrappers.
     unsafe {
         let scm = ScHandle(OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?);
         let service = match OpenServiceW(
             scm.0,
-            &HSTRING::from(VDD_SERVICE_NAME),
+            &HSTRING::from(name),
             SERVICE_STOP | SERVICE_QUERY_STATUS,
         ) {
             Ok(handle) => ScHandle(handle),
@@ -263,7 +272,7 @@ pub fn stop_vdd_service() -> Result<()> {
             ControlService(service.0, SERVICE_CONTROL_STOP, &mut status)?;
         }
         if wait_while(&service, SERVICE_STOP_PENDING)?.dwCurrentState != SERVICE_STOPPED {
-            anyhow::bail!("虚拟显示器服务未停止");
+            anyhow::bail!("服务 {name} 未停止");
         }
     }
     Ok(())
@@ -535,6 +544,7 @@ pub fn watch(cfg: &WatchConfig) -> Result<()> {
     let mut armed = true;
     let mut rounds = 0u32;
     let mut live: Option<Live> = None;
+    let mut desktop_input = crate::desktop_input::Supervisor::default();
     log_line(
         &cfg.log,
         json!({
@@ -560,6 +570,7 @@ pub fn watch(cfg: &WatchConfig) -> Result<()> {
             log_line(&cfg.log, json!({"event": "watch_stop", "rounds": rounds}));
             return Ok(());
         }
+        desktop_input.maintain(&cfg.out_dir);
         if legacy_mode(cfg) {
             // 老路径：一次一轮，采完即退，不改状态机（e2e 依赖它的阻塞语义）。
             match secure_trigger() {

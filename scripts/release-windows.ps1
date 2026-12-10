@@ -103,7 +103,7 @@ if (-not $cargo -and -not $SkipRust) { throw '找不到 cargo：请安装 Rust �
 
 if (-not $SkipRust) {
     Step '构建 Rust release（agent/viewer/service/setup）' {
-        $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-service', 'hrafnspan-setup')
+        $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-service', 'hrafnspan-setup', 'hrafnspan-elevate')
         $args = @('build')
         if (-not $AllowNetwork) { $args += '--offline' }
         $args += '--release'
@@ -116,7 +116,7 @@ if (-not $SkipRust) {
 }
 
 $binDir = Join-Path $CargoTarget 'release'
-foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
+foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe', 'hrafnspan-elevate.exe') {
     $p = Join-Path $binDir $n
     if (-not (Test-Path -LiteralPath $p)) { throw ('缺少 ' + $p + '（Rust release 没构建？去掉 -SkipRust）') }
 }
@@ -157,6 +157,7 @@ Step '收集 PDB 调试符号（发布符号包）' {
         'hrafnspan-agent.exe',
         'hrafnspan-viewer.exe',
         'hrafnspan-service.exe',
+        'hrafnspan-elevate.exe',
         'hrafnspan-setup.exe'
     ) | ForEach-Object { Join-Path $binDir $_ }
     $symbolExes += $shellExe
@@ -224,7 +225,7 @@ foreach ($legacyRelay in 'hrafnspan-relay.exe', 'openremote-relay.exe') {
 $stagedExe = Join-Path $stage $ExeName
 
 Step '摆二进制与文档' {
-    foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
+    foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe', 'hrafnspan-elevate.exe') {
         Copy-Item -LiteralPath (Join-Path $binDir $n) -Destination (Join-Path $stage $n) -Force
     }
     Copy-Item -LiteralPath $shellExe -Destination (Join-Path $stage $ExeName) -Force

@@ -89,8 +89,7 @@ Name: "{group}\卸载 Hrafnspan"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Hrafnspan"; Filename: "{app}\{#ShellExe}"; Tasks: desktopicon
 
 [Run]
-; 装完直接启动外壳（静默安装不启动）。服务注册要管理员，这里不自动做：
-; 交给「设置 → 被控服务」或命令行 hrafnspan-setup.exe --service on。
+; 安全桌面/管理员窗口输入服务由安装后步骤注册；普通界面仍以用户权限启动。
 Filename: "{app}\{#ShellExe}"; Description: "启动 Hrafnspan"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -101,6 +100,14 @@ Filename: "{app}\hrafnspan-service.exe"; Parameters: "--uninstall-owned"; Flags:
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+var
+  SystemComponentsFailed: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if SystemComponentsFailed then Result := 1 else Result := 0;
+end;
+
 // ── 虚拟显示器驱动（第三方 MttVDD）────────────────────────────────────────────
 // 为什么不在 [Run] 里直接写 Filename: setup.exe --vdd install：
 // 安装器本身是 per-user（PrivilegesRequired=lowest），直接 Exec 只会以普通权限跑，
@@ -127,7 +134,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Action, SetupExe, WorkDir: String;
+  Action, SetupExe, WorkDir, Parameters: String;
   ResultCode: Integer;
   Started: Boolean;
 begin
@@ -139,38 +146,42 @@ begin
   // Repair a bundled legacy adapter even when the optional driver task is unchecked.
   if VddRegistered() and OwnedVddInstalled() then Action := 'repair'
   else if WizardIsTaskSelected('vdddriver') then Action := 'install'
-  else Exit;
+  else Action := '';
 
+  Parameters := '--elevation install';
+  if Action <> '' then Parameters := Parameters + ' --vdd ' + Action;
   if WizardSilent then
   begin
     // Elevated unattended deployments can repair an existing adapter without UAC.
-    if Action <> 'repair' then Exit;
-    Started := Exec(SetupExe, '--vdd ' + Action, WorkDir, SW_HIDE,
+    Started := Exec(SetupExe, Parameters, WorkDir, SW_HIDE,
       ewWaitUntilTerminated, ResultCode);
   end
   else
-    Started := ShellExec('runas', SetupExe, '--vdd ' + Action, WorkDir,
+    Started := ShellExec('runas', SetupExe, Parameters, WorkDir,
       SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
 
   if Started and (ResultCode = 0) then Exit;
-  Log('Virtual display action failed: ' + Action + ' (' + IntToStr(ResultCode) + ')');
+  SystemComponentsFailed := True;
+  Log('System component installation failed: ' + Parameters + ' (' + IntToStr(ResultCode) + ')');
   if not WizardSilent then
-    MsgBox('虚拟显示器驱动操作未完成。请确认已恢复物理屏幕，并以管理员身份运行：' + #13#10 +
-           SetupExe + ' --vdd ' + Action, mbError, MB_OK);
+    MsgBox('管理员窗口与 UAC 支持组件未完成安装。请以管理员身份运行：' + #13#10 +
+           SetupExe + ' ' + Parameters, mbError, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ResultCode: Integer;
+  Parameters: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
   // 静默卸载不弹 UAC（更新流程会触发卸载，弹窗会让升级卡死）。
   if UninstallSilent then Exit;
   // 没装过驱动就别弹 UAC；也避免在别人的机器上做无意义的提权请求。
-  if not VddRegistered() then Exit;
   if not FileExists(ExpandConstant('{app}\hrafnspan-setup.exe')) then Exit;
-  if not OwnedVddInstalled() then Exit;
-  ShellExec('runas', ExpandConstant('{app}\hrafnspan-setup.exe'), '--vdd uninstall',
+  Parameters := '--elevation uninstall';
+  if VddRegistered() and OwnedVddInstalled() then
+    Parameters := Parameters + ' --vdd uninstall';
+  ShellExec('runas', ExpandConstant('{app}\hrafnspan-setup.exe'), Parameters,
     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // 卸载驱动失败不阻断卸载：文件被占用时保留驱动比留下半个安装目录更好收拾，
   // 用户还能在设备管理器里手动移除。签名证书按策略保留，卸载时不删。

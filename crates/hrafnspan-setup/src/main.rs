@@ -52,6 +52,10 @@ struct Args {
     #[arg(long, value_name = "ACTION", value_parser = ["install", "repair", "repair-needed", "uninstall", "status", "service"])]
     vdd: Option<String>,
 
+    /// Install/repair or uninstall the privileged input and secure desktop service.
+    #[arg(long, value_parser = ["install", "uninstall", "status"])]
+    elevation: Option<String>,
+
     /// 绿包所在目录（默认本 exe 所在目录）。
     #[arg(long)]
     source: Option<PathBuf>,
@@ -94,6 +98,13 @@ fn main() -> Result<()> {
     hrafnspan_common::crash::install_panic_hook("setup");
     let args = Args::parse();
     let layout = Layout::resolve(args.dir.clone());
+
+    if let Some(action) = &args.elevation {
+        elevation_command(action)?;
+        if args.vdd.is_none() {
+            return Ok(());
+        }
+    }
 
     // 驱动动作单独成路：它不碰安装目录，也不该因为 --status 之类的组合被跳过。
     if let Some(action) = args.vdd.clone() {
@@ -273,7 +284,65 @@ fn vdd_command(action: &str, args: &Args) -> Result<()> {
     }
 }
 
-fn vdd_service_exe() -> Result<PathBuf> {
+// STOPPED can precede the last process image/DLL handle being released.
+fn retry_service_file<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> Result<T> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(32 | 33)))
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn elevation_command(action: &str) -> Result<()> {
+    if action == "status" {
+        println!("{:?}", hrafnspan_elevate::feed::service_state());
+        return Ok(());
+    }
+    anyhow::ensure!(
+        hrafnspan_vdd::provision::is_elevated(),
+        "安全桌面服务安装/卸载需要管理员权限"
+    );
+    let destination = program_files_dir()?
+        .join("Hrafnspan")
+        .join("hrafnspan-elevate.exe");
+    if action == "uninstall" {
+        hrafnspan_elevate::svc::uninstall()?;
+        if destination.exists() {
+            retry_service_file(|| std::fs::remove_file(&destination))?;
+        }
+        return Ok(());
+    }
+    let source = std::env::current_exe()?.with_file_name("hrafnspan-elevate.exe");
+    anyhow::ensure!(source.is_file(), "安装包缺少 hrafnspan-elevate.exe");
+    hrafnspan_elevate::svc::stop_elevation_service()?;
+    std::fs::create_dir_all(destination.parent().unwrap())?;
+    if source != destination {
+        retry_service_file(|| std::fs::copy(&source, &destination))?;
+    }
+    // The service runs outside the per-user package, so carry its bundled CRT.
+    for dll in ["vcruntime140.dll", "vcruntime140_1.dll"] {
+        let bundled = std::env::current_exe()?.with_file_name(dll);
+        let installed = destination.with_file_name(dll);
+        if bundled.is_file() && bundled != installed {
+            retry_service_file(|| std::fs::copy(&bundled, &installed))?;
+        }
+    }
+    hrafnspan_elevate::svc::install(&destination)?;
+    hrafnspan_elevate::svc::start_service(hrafnspan_elevate::svc::SERVICE_NAME)?;
+    println!("安全桌面服务已安装并启动");
+    Ok(())
+}
+
+fn program_files_dir() -> Result<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
@@ -281,7 +350,11 @@ fn vdd_service_exe() -> Result<PathBuf> {
     let path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)? };
     let result = unsafe { path.to_string() };
     unsafe { CoTaskMemFree(Some(path.0.cast())) };
-    Ok(PathBuf::from(result?)
+    Ok(PathBuf::from(result?))
+}
+
+fn vdd_service_exe() -> Result<PathBuf> {
+    Ok(program_files_dir()?
         .join("Hrafnspan VDD")
         .join("hrafnspan-vdd-service.exe"))
 }
@@ -578,4 +651,31 @@ fn unregister_service(exe: &Path) -> Result<()> {
         anyhow::bail!("服务卸载命令返回 {}", status);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod service_file_tests {
+    use super::*;
+    #[test]
+    fn retries_service_image_release_race() {
+        let mut calls = 0;
+        let value = retry_service_file(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(calls, 3);
+    }
+    #[test]
+    fn preserves_nontransient_install_error() {
+        assert!(retry_service_file::<()>(|| Err(std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )))
+        .is_err());
+    }
 }

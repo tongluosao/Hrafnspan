@@ -43,7 +43,7 @@ $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 
 if (-not $SkipBuild) {
     Step "构建 Rust 二进制" {
-        $pkgArgs = @("build", "-q", "-p", "hrafnspan-agent", "-p", "hrafnspan-viewer", "-p", "hrafnspan-service", "-p", "hrafnspan-setup")
+        $pkgArgs = @("build", "-q", "-p", "hrafnspan-agent", "-p", "hrafnspan-viewer", "-p", "hrafnspan-service", "-p", "hrafnspan-setup", "-p", "hrafnspan-elevate")
         if ($Configuration -eq "release") { $pkgArgs += "--release" }
         & $cargo @pkgArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
@@ -61,6 +61,7 @@ $binaries = @(
     @{ Name = "hrafnspan-viewer.exe";  Path = Join-Path $binDir "hrafnspan-viewer.exe" },
     @{ Name = "hrafnspan-service.exe"; Path = Join-Path $binDir "hrafnspan-service.exe" },
     @{ Name = "hrafnspan-setup.exe";   Path = Join-Path $binDir "hrafnspan-setup.exe" },
+    @{ Name = "hrafnspan-elevate.exe"; Path = Join-Path $binDir "hrafnspan-elevate.exe" },
     @{ Name = "hrafnspan-shell.exe";   Path = $ShellExe }
 )
 $panelExe = Join-Path $repo "build\agentui\bin\hrafnspan-agentui.exe"

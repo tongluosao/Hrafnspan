@@ -91,6 +91,15 @@ enum Command {
         #[arg(long, default_value = "on")]
         sas: String,
     },
+    /// Privileged input on the interactive Default desktop (service-owned).
+    InputHelper {
+        #[arg(long)]
+        session: u32,
+        #[arg(long)]
+        nonce: String,
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
     /// 注册服务（需要管理员）
     Install {
         #[arg(long)]
@@ -116,6 +125,18 @@ fn main() -> Result<()> {
 
 fn run(args: Args) -> Result<bool> {
     match args.command {
+        Command::InputHelper {
+            session,
+            nonce,
+            out_dir,
+        } => {
+            hrafnspan_elevate::desktop_input::run(
+                session,
+                u64::from_str_radix(&nonce, 16)?,
+                &out_dir,
+            )?;
+            Ok(true)
+        }
         Command::Probe { timeout_ms } => probe(timeout_ms),
         Command::Capture {
             png,
