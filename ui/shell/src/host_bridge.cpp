@@ -13,6 +13,8 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QLocalSocket>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
 #include <QRegularExpression>
 #include <QSettings>
@@ -614,6 +616,7 @@ void HostBridge::begin()
         m_pairCode.clear();
         emit pairCodeChanged();
     }
+    m_appliedNetworkSettings.clear();
     m_proc.setProgram(m_agentPath);
     m_proc.setArguments(args);
     // 打一行实际命令行（截断 200 字符）：被控端起不来时第一个问题是「到底传了什么参数」，从日志倒推 QProcess 拼装不可靠。
@@ -645,6 +648,66 @@ void HostBridge::stop()
         m_effectiveEncoder.clear();
         emit effectiveEncoderChanged();
     }
+}
+
+void HostBridge::refreshNetworkSettings()
+{
+    // Account rendezvous takes a fresh snapshot for each attempt. Reconfigure
+    // only the control plane: no process restart or active-stream teardown.
+    if (!running() || m_controlPipe.isEmpty() || m_accountSession.isEmpty() || m_offlineDir)
+        return;
+    if (m_networkUpdateBusy) {
+        m_networkUpdatePending = true;
+        return;
+    }
+    auto settings = makeSettings();
+    settings->sync();
+    const QJsonObject config {
+        {QStringLiteral("stun"), settings->value(QStringLiteral("relay/stun")).toString().trimmed()},
+        {QStringLiteral("stun_alt"), settings->value(QStringLiteral("relay/stunAlt")).toString().trimmed()},
+        {QStringLiteral("physical_only"), settings->value(QStringLiteral("relay/physical_only"), false).toBool()},
+        {QStringLiteral("extra"), settings->value(QStringLiteral("punch/extra")).toStringList().join(QLatin1Char(','))}
+    };
+    const QByteArray payload = QJsonDocument(config).toJson(QJsonDocument::Compact);
+    if (payload == m_appliedNetworkSettings)
+        return;
+    m_networkUpdateBusy = true;
+    auto *socket = new QLocalSocket(this);
+    auto *timeout = new QTimer(socket);
+    timeout->setSingleShot(true);
+    const auto finish = [this, socket, payload](bool ok, const QString &reason) {
+        if (socket->property("finished").toBool()) return;
+        socket->setProperty("finished", true);
+        m_networkUpdateBusy = false;
+        if (ok) {
+            m_appliedNetworkSettings = payload;
+            setMessage(tr("网络配置已保存并生效，当前串流保持连接"));
+            qInfo("host network settings applied");
+        } else {
+            setMessage(tr("网络配置已保存，但应用失败：%1").arg(reason));
+            qWarning("host network settings rejected: %s", qPrintable(reason));
+        }
+        socket->abort();
+        socket->deleteLater();
+        if (m_networkUpdatePending) {
+            m_networkUpdatePending = false;
+            QTimer::singleShot(0, this, &HostBridge::refreshNetworkSettings);
+        }
+    };
+    connect(socket, &QLocalSocket::connected, this, [socket, payload] {
+        socket->write("network " + payload + '\n');
+    });
+    connect(socket, &QLocalSocket::readyRead, this, [socket, finish] {
+        if (!socket->canReadLine()) return;
+        const QString reply = QString::fromUtf8(socket->readLine()).trimmed();
+        finish(reply == QStringLiteral("ok"), reply);
+    });
+    connect(socket, &QLocalSocket::errorOccurred, this, [socket, finish](QLocalSocket::LocalSocketError) {
+        finish(false, socket->errorString());
+    });
+    connect(timeout, &QTimer::timeout, this, [finish] { finish(false, tr("被控端未确认配置更新")); });
+    timeout->start(2000);
+    socket->connectToServer(m_controlPipe);
 }
 
 void HostBridge::setAccountSession(const QString &base, const QString &path)
@@ -1279,6 +1342,8 @@ void HostBridge::handleLine(const QString &raw)
             emit connectionsChanged();
         }
         setState(QStringLiteral("waiting"));
+        // Catch edits made while the child was still starting its control pipe.
+        QTimer::singleShot(100, this, &HostBridge::refreshNetworkSettings);
         if (m_accountRestartPending)
             QTimer::singleShot(0, this, &HostBridge::restartForAccountWhenIdle);
     } else if (event == QStringLiteral("host_connecting") || event == QStringLiteral("session_takeover")) {

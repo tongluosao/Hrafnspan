@@ -179,10 +179,7 @@ pub struct UdpAcceptor {
     pub sender: tokio::sync::mpsc::Sender<crate::AcceptedConnection>,
     pub identity: Arc<hrafnspan_tls::TlsIdentity>,
     pub congestion: hrafnspan_quic::Congestion,
-    pub stun: String,
-    pub stun_alt: Option<String>,
-    pub physical_only: bool,
-    pub extra: Vec<hrafnspan_punch::ExtraEgress>,
+    pub network: crate::network_settings::RuntimeNetwork,
 }
 
 impl UdpAcceptor {
@@ -713,12 +710,13 @@ fn on_created(
                 let local = hrafnspan_discovery::local_ipv4_addrs()
                     .into_iter()
                     .map(std::net::IpAddr::V4);
+                let network = udp.network.snapshot();
                 match hrafnspan_punch::invitation::account_socket(
-                    &udp.stun,
-                    udp.stun_alt.as_deref(),
-                    udp.physical_only,
+                    &network.stun,
+                    network.stun_alt.as_deref(),
+                    network.physical_only,
                     local,
-                    &udp.extra,
+                    &network.extra,
                 ) {
                     Ok((socket, addresses)) if !addresses.is_empty() => {
                         answer = account::udp_payload(
@@ -1003,10 +1001,14 @@ mod tests {
             sender,
             identity: identity.clone(),
             congestion: hrafnspan_quic::Congestion::default(),
-            stun: "127.0.0.1:9".into(),
-            stun_alt: None,
-            physical_only: false,
-            extra: vec![],
+            network: crate::network_settings::RuntimeNetwork::new(
+                crate::network_settings::NetworkSettings {
+                    stun: "127.0.0.1:9".into(),
+                    stun_alt: None,
+                    physical_only: false,
+                    extra: vec![],
+                },
+            ),
         };
         let host_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();

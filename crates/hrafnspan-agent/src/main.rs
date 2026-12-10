@@ -15,6 +15,7 @@ mod secure_helper;
 mod secure_stream;
 // --upnp（UPnP / NAT-PMP 端口映射）：只在直连监听模式下启用。
 mod direct_upnp;
+mod network_settings;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -4354,6 +4355,7 @@ fn control_reply(
 #[cfg(windows)]
 async fn control_pipe_loop(
     name: String,
+    network: network_settings::RuntimeNetwork,
     kick: std::sync::Arc<tokio::sync::Notify>,
     code_ctx: Option<std::sync::Arc<PipeCodeCtx>>,
     push_slot: Option<
@@ -4396,7 +4398,20 @@ async fn control_pipe_loop(
         let cmd = line.trim();
         debug!(command = cmd, "收到控制命令");
         // 解析与执行分开：解析是纯函数（可单测），执行只做"通知一下"和"写回一行"。
-        let reply = control_reply(cmd, code_ctx.as_deref(), push_slot.as_ref());
+        let reply = if let Some(json) = cmd.strip_prefix("network ") {
+            match network.update(json) {
+                Ok(()) => {
+                    info!(
+                        event = "network_settings_applied",
+                        "网络配置已更新，现有串流保持连接"
+                    );
+                    PipeReply::Ok
+                }
+                Err(error) => PipeReply::Error(error.to_string()),
+            }
+        } else {
+            control_reply(cmd, code_ctx.as_deref(), push_slot.as_ref())
+        };
         if matches!(reply, PipeReply::Disconnect) {
             // 必须用 notify_one 而不是 notify_waiters：后者只唤醒此刻正停在 notified() 上的任务、不存许可，
             // 而主循环大部分时间在 select! 里等别的分支，回来时通知已丢；notify_one 会把许可存下来。
@@ -4413,6 +4428,7 @@ async fn control_pipe_loop(
 #[cfg(not(windows))]
 async fn control_pipe_loop(
     _name: String,
+    _network: network_settings::RuntimeNetwork,
     _kick: std::sync::Arc<tokio::sync::Notify>,
     _code_ctx: Option<std::sync::Arc<PipeCodeCtx>>,
     _push_slot: Option<
@@ -6172,6 +6188,19 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let network_settings =
+        network_settings::RuntimeNetwork::new(network_settings::NetworkSettings {
+            stun: args
+                .stun
+                .clone()
+                .unwrap_or_else(|| hrafnspan_punch::invitation::ACCOUNT_STUN.into()),
+            stun_alt: args.stun_alt.clone(),
+            physical_only: args.physical_only,
+            extra: hrafnspan_punch::parse_extra_list(
+                args.punch_extra.as_deref().unwrap_or_default(),
+            )
+            .map_err(anyhow::Error::msg)?,
+        });
     let (account_udp_tx, mut account_udp_rx) = tokio::sync::mpsc::channel(2);
     let account = match account_cfg {
         Some(cfg) => {
@@ -6222,15 +6251,7 @@ async fn main() -> Result<()> {
                                 sender: account_udp_tx,
                                 identity: Arc::new(identity),
                                 congestion: cc,
-                                stun: args.stun.clone().unwrap_or_else(|| {
-                                    hrafnspan_punch::invitation::ACCOUNT_STUN.into()
-                                }),
-                                stun_alt: args.stun_alt.clone(),
-                                physical_only: args.physical_only,
-                                extra: hrafnspan_punch::parse_extra_list(
-                                    args.punch_extra.as_deref().unwrap_or_default(),
-                                )
-                                .unwrap_or_default(),
+                                network: network_settings.clone(),
                             })
                         } else {
                             None
@@ -6585,7 +6606,9 @@ async fn main() -> Result<()> {
             })
         });
         let push_slot = std::sync::Arc::clone(&pipe_push);
-        tokio::spawn(async move { control_pipe_loop(name, kick, code_ctx, Some(push_slot)).await });
+        tokio::spawn(async move {
+            control_pipe_loop(name, network_settings, kick, code_ctx, Some(push_slot)).await
+        });
     }
 
     // 选卡信息在这里枚举一次（DXGI + CUDA，首次约 50 ms），让 HelloAck 的能力位判断只剩查表。

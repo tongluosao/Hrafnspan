@@ -101,6 +101,7 @@ public:
     // --agent 显式指定 exe；为空时按 exe 同目录 / 开发机构建目录找。
     void setAgentPath(const QString &path);
     void setAccountSession(const QString &base, const QString &path);
+    void refreshNetworkSettings();
     void setListen(const QString &listen);
     // 查一次 SCM：启动时与每次 begin 前（用户可能在开着外壳时装了服务）；查询失败只留日志、不改既有结论。
     Q_INVOKABLE void refreshServiceState();
@@ -184,6 +185,9 @@ private:
     QString m_elevationServiceState;
     QByteArray m_pending;
     QByteArray m_outPending;
+    bool m_networkUpdateBusy = false;
+    bool m_networkUpdatePending = false;
+    QByteArray m_appliedNetworkSettings;
     // 连接码与它的有效期：deadline 用毫秒时间戳算，倒计时每秒刷新一次界面。
     QString m_linkCode;
     int m_linkCodeTtl = 60;

@@ -113,6 +113,7 @@ void RelayBridge::setString(QString &field, const QString &value, const QString 
     m_settings->setValue(key, normalized);
     m_settings->sync();
     // 只打是否配置，不打值本身：房间名常常是设备 id，不必留在日志里。
+    emit configurationChanged();
     qInfo("relay setting: %s set=%d", label, normalized.isEmpty() ? 0 : 1);
     emit changed();
 }
@@ -145,6 +146,7 @@ void RelayBridge::setPhysicalOnly(bool value)
     m_settings->setValue(QStringLiteral("relay/physical_only"), value);
     m_settings->sync();
     // 只记开/关：排查「打洞为什么问不到出口」的第一条线索，且不含地址信息。
+    emit configurationChanged();
     qInfo("relay setting: physical-only on=%d", value ? 1 : 0);
     emit changed();
 }
@@ -156,6 +158,7 @@ void RelayBridge::setPunchOnly(bool value)
     m_punchOnly = value;
     m_settings->setValue(QStringLiteral("punch/only"), value);
     m_settings->sync();
+    emit configurationChanged();
     emit changed();
 }
 
@@ -415,6 +418,7 @@ void RelayBridge::persistExtra()
 {
     m_settings->setValue(QStringLiteral("punch/extra"), m_punchExtra);
     m_settings->sync();
+    emit configurationChanged();
 }
 
 void RelayBridge::probeStun()

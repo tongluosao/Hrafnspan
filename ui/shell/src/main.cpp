@@ -365,6 +365,8 @@ int main(int argc, char *argv[])
     // 本机被控桥：与 viewer 桥并列，分别负责「连出去」与「被连进来」；软件启动时默认开启被控，用户可随时关闭。
     HostBridge host;
     host.setAgentPath(resolveAgentPath(app.arguments()));
+    QObject::connect(&relayBridge, &RelayBridge::configurationChanged, &host,
+                     &HostBridge::refreshNetworkSettings);
     const auto syncHostAccount = [&host, &account] {
         if (account.signedIn())
             host.setAccountSession(account.server(),

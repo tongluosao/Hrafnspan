@@ -15,7 +15,7 @@ class ViewerBridge;
 class RelayBridge : public QObject
 {
     Q_OBJECT
-    // 四个字符串项可读写并立即落盘：改完不用保存，下一次连接就带上。
+    // 修改立即落盘；configurationChanged 通知账号被控端热更新，新连接使用新值。
     Q_PROPERTY(QString relayAddr READ relayAddr WRITE setRelayAddr NOTIFY changed)
     Q_PROPERTY(QString relayRoom READ relayRoom WRITE setRelayRoom NOTIFY changed)
     Q_PROPERTY(QString stunPrimary READ stunPrimary WRITE setStunPrimary NOTIFY changed)
@@ -78,6 +78,8 @@ public slots:
     Q_INVOKABLE void probeStun();
 
 signals:
+    // Persisted connection settings only; probe/error UI changes must not reload the host.
+    void configurationChanged();
     // ok=false 时 addr 为空，失败原因在 lastError。
     void probeFinished(bool ok, QString addr);
     // 任一属性变化（QML 文本、列表与错误行都绑这个）。
