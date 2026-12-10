@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "opus",
  "thiserror 2.0.21",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "ed25519-dalek",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-auth-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "hrafnspan-auth",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-auth",
  "hrafnspan-capture",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-clipboard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-codec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-capture",
  "hrafnspan-proto",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-common"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "tracing",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-dev"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-discovery"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "if-addrs",
  "mdns-sd",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-elevate"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-files"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-proto",
  "serde",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-hid"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-input",
  "hrafnspan-proto",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-input"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-proto",
  "thiserror 2.0.21",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-linkcode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-auth",
  "hrafnspan-discovery",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-mobile"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-audio",
  "hrafnspan-auth",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "postcard",
  "serde",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-punch"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "if-addrs",
  "thiserror 2.0.21",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-quic"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "hrafnspan-proto",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-record"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hrafnspan-audio",
  "hrafnspan-proto",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-relay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "hmac",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-service"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-setup"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-signal"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "hrafnspan-auth",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-tls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-transport"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "hrafnspan-proto",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-upnp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "igd-next",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-vdd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "hrafnspan-viewer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",

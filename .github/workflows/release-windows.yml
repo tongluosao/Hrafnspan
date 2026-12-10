@@ -57,7 +57,7 @@ jobs:
       - name: 构建 Rust release
         shell: pwsh
         run: |
-          $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-service', 'hrafnspan-setup')
+          $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-service', 'hrafnspan-setup', 'hrafnspan-elevate')
           & cargo build --release ($pkgs | ForEach-Object { @('-p', $_) })
           if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
 
@@ -70,6 +70,7 @@ jobs:
             target/release/hrafnspan-viewer.exe
             target/release/hrafnspan-service.exe
             target/release/hrafnspan-setup.exe
+            target/release/hrafnspan-elevate.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -345,3 +346,4 @@ jobs:
             dist/release-${{ env.version }}/hrafnspan-${{ env.version }}-android-arm64.apk
             dist/SHA256SUMS.txt
           generate_release_notes: false
+          body_path: docs/releases/${{ github.ref_name }}.md
