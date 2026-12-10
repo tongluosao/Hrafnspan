@@ -560,6 +560,7 @@ fn screen_size() -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn maps_scaled_window_back_to_remote_coordinates() {
@@ -580,6 +581,7 @@ mod tests {
 
     #[test]
     fn queue_is_bounded() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         INTERACTIVE.store(true, Ordering::Relaxed);
         if let Ok(mut q) = input_queue().lock() {
             q.clear();
@@ -600,6 +602,7 @@ mod tests {
 
     #[test]
     fn non_interactive_mode_does_not_queue() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         INTERACTIVE.store(false, Ordering::Relaxed);
         if let Ok(mut q) = input_queue().lock() {
             q.clear();

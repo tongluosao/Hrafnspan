@@ -16,7 +16,7 @@ Rectangle {
     property string resolution: ""
     property int fps: 0
     property int mbps: 0
-    // latency 是链路 RTT，e2eText 是端到端（链路 + 解码 + 呈现）。
+    // RTT and frame processing are software metrics; neither measures input-to-monitor response.
     property string latency: "—"
     property string e2eText: "—"
     property string latencyDetail: ""
@@ -146,13 +146,13 @@ Rectangle {
                     wrapMode: Text.NoWrap
                 }
                 Text {
-                    text: qsTr("端到端 ") + capsule.e2eText
+                    text: qsTr("画面处理 ") + capsule.e2eText
                     typography: Typography.Caption
                     color: UiTokens.overlayTextDim
                     wrapMode: Text.NoWrap
                 }
                 Text {
-                    text: qsTr("链路 ") + capsule.latency
+                    text: qsTr("网络 RTT ") + capsule.latency
                     typography: Typography.Caption
                     color: UiTokens.overlayTextDim
                     wrapMode: Text.NoWrap

@@ -49,6 +49,8 @@ fn spread_json(s: &Spread) -> serde_json::Value {
 
 mod account;
 mod account_cli;
+mod display_queue;
+mod fast_input;
 #[cfg(windows)]
 mod ipcshm;
 mod present;
@@ -124,6 +126,8 @@ struct SessionTally {
 #[derive(Parser, Debug)]
 #[command(name = "hrafnspan-viewer", about = "Hrafnspan 主控端")]
 struct Args {
+    #[arg(skip = fast_input::InputRouter::live())]
+    fast_input: fast_input::InputRouter,
     /// 被控端地址。给了 --link-code 时这个值被忽略（地址从码里展开）。
     #[arg(long, default_value = "127.0.0.1:9500")]
     connect: String,
@@ -469,8 +473,8 @@ struct Args {
     #[arg(long, default_value = "on")]
     tls: String,
 
-    /// 数据面传输：tcp（默认，可叠加 TLS）或 quic（UDP，视频走 datagram）。
-    #[arg(long, default_value = "tcp")]
+    /// 数据面传输：auto（默认，QUIC 优先、失败回退 TCP）/ tcp / quic。
+    #[arg(long, default_value = "auto")]
     transport: String,
 
     /// QUIC 拥塞控制算法：bbr（默认，抗随机丢包）/ cubic / reno（仅 --transport quic）。
@@ -1117,7 +1121,7 @@ fn reconnect_give_up(attempts: u32, max_attempts: u32) -> bool {
 ///
 /// 没有这段，控制端一旦连不上（被控端没开、指纹变了），外壳点「停止」不会有任何反应。
 async fn wait_or_stop(
-    commands: &mut Option<tokio::sync::mpsc::UnboundedReceiver<control::Command>>,
+    commands: &mut Option<tokio::sync::mpsc::Receiver<control::Command>>,
     delay_ms: Option<u64>,
     cfg: &mut ClientConfig,
 ) -> bool {
@@ -1243,7 +1247,7 @@ enum RestartAction {
 // Let the previous media pipeline release its host slot and fold queued codec
 // changes into a single connection using the most recent quality settings.
 async fn settle_restart(
-    commands: &mut Option<tokio::sync::mpsc::UnboundedReceiver<control::Command>>,
+    commands: &mut Option<tokio::sync::mpsc::Receiver<control::Command>>,
     cfg: &mut ClientConfig,
     deferred: &mut std::collections::VecDeque<control::Command>,
 ) -> RestartAction {
@@ -1501,14 +1505,21 @@ mod control {
     ///
     /// stdin 是阻塞的，不能放在 async 任务里；读到 EOF（外壳退出）就关通道，
     /// 上层的 `try_recv` 会自然变成 Disconnected，不需要额外的退出信号。
-    pub fn spawn_reader() -> mpsc::UnboundedReceiver<Command> {
+    pub fn spawn_reader() -> mpsc::Receiver<Command> {
         spawn_reader_with_selection(None)
     }
 
     pub fn spawn_reader_with_selection(
         selection: Option<hrafnspan_client::SessionSelectionHub>,
-    ) -> mpsc::UnboundedReceiver<Command> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> mpsc::Receiver<Command> {
+        spawn_reader_with_routes(selection, super::fast_input::InputRouter::default())
+    }
+
+    pub fn spawn_reader_with_routes(
+        selection: Option<hrafnspan_client::SessionSelectionHub>,
+        input: super::fast_input::InputRouter,
+    ) -> mpsc::Receiver<Command> {
+        let (tx, rx) = mpsc::channel(64);
         std::thread::Builder::new()
             .name("ipc-stdin".into())
             .spawn(move || {
@@ -1517,38 +1528,45 @@ mod control {
                 for line in stdin.lock().lines() {
                     let Ok(line) = line else { break };
                     if let Some(selection) = &selection {
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if value.get("cmd").and_then(|value| value.as_str())
-                                == Some("select_windows_session")
-                            {
-                                if let (Some(request), Some(target)) = (
-                                    value
-                                        .get("request")
-                                        .and_then(|value| value.as_u64())
-                                        .and_then(|value| u32::try_from(value).ok()),
-                                    value.get("target"),
-                                ) {
-                                    if let Ok(target) =
-                                        serde_json::from_value::<
+                        if line.contains("select_windows_session") {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                                if value.get("cmd").and_then(|value| value.as_str())
+                                    == Some("select_windows_session")
+                                {
+                                    if let (Some(request), Some(target)) = (
+                                        value
+                                            .get("request")
+                                            .and_then(|value| value.as_u64())
+                                            .and_then(|value| u32::try_from(value).ok()),
+                                        value.get("target"),
+                                    ) {
+                                        if let Ok(target) = serde_json::from_value::<
                                             hrafnspan_proto::WindowsSessionTarget,
-                                        >(target.clone())
-                                    {
-                                        selection.submit(request, target);
+                                        >(
+                                            target.clone()
+                                        ) {
+                                            selection.submit(request, target);
+                                        }
                                     }
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                     }
                     match Command::parse(&line) {
                         None => continue,
                         Some(Ok(cmd)) => {
+                            if let Command::Input { ref event } = cmd {
+                                if input.dispatch((*event).to_event()) {
+                                    continue;
+                                }
+                            }
                             if matches!(cmd, Command::Stop) {
                                 if let Some(selection) = &selection {
                                     selection.cancel();
                                 }
                             }
-                            if tx.send(cmd).is_err() {
+                            if tx.blocking_send(cmd).is_err() {
                                 break;
                             }
                         }
@@ -1616,6 +1634,8 @@ mod ipc {
             }
             Publish::Failed => frame(width, height, bgra),
         }
+        // Wake the shell immediately instead of waiting for its polling timer.
+        status(r#"{"frameReady":true}"#);
     }
 }
 /// 窗口输入 → 线上输入事件：只做坐标映射，不做业务判断。
@@ -2280,7 +2300,7 @@ fn collect_dir_files(
 const MAX_PLC_FRAMES: u32 = 5;
 /// 采集线程与播放线程之间的队列深度：32 × 20 ms = 640 ms。
 /// 再大只会让"断流时还在读旧数据"的时间变长，对抖动没有额外帮助。
-const AUDIO_QUEUE: usize = 32;
+const AUDIO_QUEUE: usize = 4;
 /// 起播等待上限：只收到一两包也要在 200 ms 内出声，
 /// 否则一段很短的提示音永远等不到攒满 60 ms 的缓冲。
 const AUDIO_START_DEADLINE: Duration = Duration::from_millis(200);
@@ -2699,7 +2719,7 @@ enum VoiceKind {
 /// 语音编码码率：语音只要听得清，24 kbps 足够，别跟画面抢带宽。
 const VOICE_BITRATE_KBPS: u32 = 24;
 /// 上行队列深度：16 × 20 ms = 320 ms。满了就丢新包（语音宁缺不旧）。
-const VOICE_QUEUE: usize = 16;
+const VOICE_QUEUE: usize = 4;
 
 impl VoiceKind {
     /// 三层返回值：None = 取值非法；Some(None) = 显式关闭；Some(Some(_)) = 开启。
@@ -2902,6 +2922,114 @@ fn display_modes_json(m: &hrafnspan_proto::DisplayModes) -> serde_json::Value {
             .collect(),
     )
 }
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        // SAFETY: Win32 multimedia timer API; paired with timeEndPeriod(1) in Drop.
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            // SAFETY: Matches successful timeBeginPeriod(1) in acquire().
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResTimerGuard;
+
+#[cfg(not(windows))]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
+enum SessionWork<T> {
+    Network(T),
+    Commands,
+    Closed,
+    Poll,
+}
+
+async fn wait_session_work<T>(
+    network: impl std::future::Future<Output = T>,
+    commands: &mut Option<tokio::sync::mpsc::Receiver<control::Command>>,
+    deferred: &mut std::collections::VecDeque<control::Command>,
+    poll: Duration,
+) -> SessionWork<T> {
+    if !deferred.is_empty() {
+        return SessionWork::Commands;
+    }
+    if let Some(rx) = commands.as_mut() {
+        tokio::select! {
+            event = network => SessionWork::Network(event),
+            command = rx.recv() => match command {
+                Some(command) => { deferred.push_back(command); SessionWork::Commands }
+                None => SessionWork::Closed,
+            },
+            _ = tokio::time::sleep(poll) => SessionWork::Poll,
+        }
+    } else {
+        tokio::select! {
+            event = network => SessionWork::Network(event),
+            _ = tokio::time::sleep(poll) => SessionWork::Poll,
+        }
+    }
+}
+
+fn next_live_command(
+    rx: &mut tokio::sync::mpsc::Receiver<control::Command>,
+    deferred: &mut std::collections::VecDeque<control::Command>,
+) -> Option<control::Command> {
+    let mut command = deferred.pop_front().or_else(|| rx.try_recv().ok())?;
+    if matches!(
+        command,
+        control::Command::Input {
+            event: control::InputPayload::Move { .. }
+        }
+    ) {
+        // Absolute positions supersede each other; never cross a click/key/wheel
+        // boundary or discard relative movement used by games.
+        for _ in 0..256 {
+            let Some(next) = deferred.pop_front().or_else(|| rx.try_recv().ok()) else {
+                break;
+            };
+            if matches!(
+                next,
+                control::Command::Input {
+                    event: control::InputPayload::Move { .. }
+                }
+            ) {
+                command = next;
+            } else {
+                deferred.push_front(next);
+                break;
+            }
+        }
+    }
+    Some(command)
+}
+
 /// 跑一次会话，直到主动结束（达标/窗口关闭）或连接断开。
 // 参数都是会话期间要持续读写的状态，拆成结构体只是把同一份耦合换个地方写。
 #[allow(clippy::too_many_arguments)]
@@ -2915,12 +3043,16 @@ async fn run_session(
     presenter: &mut PresenterSlot,
     tally: &mut SessionTally,
     clipboard: &ClipboardSlot,
-    commands: &mut Option<tokio::sync::mpsc::UnboundedReceiver<control::Command>>,
+    commands: &mut Option<tokio::sync::mpsc::Receiver<control::Command>>,
     deferred: &mut std::collections::VecDeque<control::Command>,
     recording: Recording,
     segments: &mut segments::Segments,
 ) -> SessionEnd {
+    let _hi_res_timer = HighResTimerGuard::acquire();
+    let _input_binding = args.fast_input.bind(client.input_sender());
     let mut last_report = std::time::Instant::now();
+    let mut last_idle_poll = std::time::Instant::now() - CLIPBOARD_POLL;
+    let mut last_present_pump = std::time::Instant::now();
     let mut sent_cursor = None;
     let mut last_dims = (0u32, 0u32);
     // 最近一帧的共享纹理句柄：周期状态行要带上它，外壳只在"换了句柄/尺寸"时
@@ -2966,7 +3098,7 @@ async fn run_session(
         }
     }
     // 共享内存帧通道：首帧才建（那时才知道尺寸），尺寸变了自动重建。
-    let mut shm = ipcshm::FrameShm::new();
+    let display = args.ipc_stdout.then(display_queue::DisplayQueue::new);
     // 崩溃报告目录在会话开始时定下来：中途换目录没有意义，换会话才该换。
     let crash_dir = args
         .crash_dir
@@ -3114,19 +3246,25 @@ async fn run_session(
     };
 
     loop {
+        if let Some(display) = &display {
+            display.drain(client, segments);
+        }
         // 200ms 超时不是错误：next_event 会一直等到下一帧，而剪贴板需要在"没有事件"
         // 的空档里被轮询，否则用户复制一段文字后要等到下一帧才会同步过去。
-        let poll = if args.ipc_cursor && client.cursor_animating() {
+        let poll = if presenter.is_some() && args.interactive {
+            Duration::from_millis(8)
+        } else if args.ipc_cursor && client.cursor_animating() {
             Duration::from_millis(33)
         } else {
             CLIPBOARD_POLL
         };
-        let maybe_event = tokio::time::timeout(poll, client.next_event()).await;
-        let maybe_event = match maybe_event {
-            Ok(Ok(e)) => Some(e),
-            Ok(Err(e)) => return SessionEnd::Lost(e.into()),
-            Err(_) => None,
-        };
+        let maybe_event =
+            match wait_session_work(client.next_event(), commands, deferred, poll).await {
+                SessionWork::Network(Ok(event)) => Some(event),
+                SessionWork::Network(Err(error)) => return SessionEnd::Lost(error.into()),
+                SessionWork::Commands | SessionWork::Poll => None,
+                SessionWork::Closed => return SessionEnd::Done,
+            };
         // --rebind-test：到点强制迁移一次，与换网触发走完全同一条逻辑。
         if let Some(at) = rebind_test_deadline {
             if !rebind_test_done && std::time::Instant::now() >= at {
@@ -3348,16 +3486,7 @@ async fn run_session(
                     let mut presented: Option<(u64, u64)> = None;
                     // 共享内存拷贝单独计时：4K 一帧 BGRA 33 MB，这一次 memcpy 必须能从
                     // "呈现"里分出来，否则分不清该优化拷贝还是该优化上屏。
-                    let mut sharemem_us = 0u64;
-                    if args.ipc_stdout {
-                        let t_copy = std::time::Instant::now();
-                        ipc::publish_frame(&mut shm, f.width, f.height, &f.bgra);
-                        sharemem_us =
-                            u64::try_from(t_copy.elapsed().as_micros()).unwrap_or(u64::MAX);
-                        segments.on_publish(sharemem_us);
-                        // 共享内存发布完成即为交付点：外壳上屏的耗时控制端看不到。
-                        presented = client.on_frame_presented(PresentSink::ShellIpc);
-                    }
+                    let sharemem_us = 0u64;
                     // 共享纹理（零拷贝第一段）：解码器在 GPU 内转好并导出 NT 句柄，这里只把元数据发出去；
                     // 外壳拿 pid+handle 去 DuplicateHandle + OpenSharedResource1 就能直接采样，不再读共享内存。
                     // 本进程的呈现仍走共享内存路径，两路并存便于逐字节比对。
@@ -3416,13 +3545,18 @@ async fn run_session(
                         // 不额外等垂直同步，所以这个数字就是真实的呈现延迟。
                         presented = client.on_frame_presented(PresentSink::Window);
 
-                        // 交互模式：窗口攒下的键鼠事件按比例映射到远端桌面后回传。
+                        // 交互模式：窗口攒下的键鼠事件按比例映射到远端桌面后合并回传。
                         // 放在呈现之后处理，保证用户看到的画面与操作位置一致。
+                        last_present_pump = std::time::Instant::now();
                         if args.interactive {
                             let (cw, ch) = p.client_size();
-                            for wi in p.take_input() {
-                                let ev = map_window_input(wi, cw, ch, f.width, f.height);
-                                if let Err(e) = client.send_input(ev).await {
+                            let inputs = p.take_input();
+                            if !inputs.is_empty() {
+                                let mapped: Vec<InputEvent> = inputs
+                                    .into_iter()
+                                    .map(|wi| map_window_input(wi, cw, ch, f.width, f.height))
+                                    .collect();
+                                if let Err(e) = client.send_inputs(mapped).await {
                                     return SessionEnd::Lost(e.into());
                                 }
                             }
@@ -3495,7 +3629,11 @@ async fn run_session(
                     if let Some((present_total_us, _)) = presented {
                         segments.on_presented(present_total_us, sharemem_us);
                     }
-                    if presented.is_none() {
+                    if let Some(display) = &display {
+                        if let Some(token) = client.take_presentation() {
+                            display.submit(f.width, f.height, f.bgra, token);
+                        }
+                    } else if presented.is_none() {
                         let _ = client.on_frame_presented(PresentSink::None);
                     }
                     tally.got += 1;
@@ -3908,12 +4046,38 @@ async fn run_session(
         }
 
         // 事件之间的空档：处理外壳送来的控制命令。
+        #[cfg(windows)]
+        if args.interactive
+            && last_dims.0 > 0
+            && last_dims.1 > 0
+            && last_present_pump.elapsed() >= Duration::from_millis(8)
+        {
+            last_present_pump = std::time::Instant::now();
+            if let Some(p) = presenter.as_mut() {
+                if !p.pump() {
+                    info!("窗口已关闭，结束会话");
+                    return SessionEnd::Done;
+                }
+                let inputs = p.take_input();
+                if !inputs.is_empty() {
+                    let (cw, ch) = p.client_size();
+                    let mapped: Vec<InputEvent> = inputs
+                        .into_iter()
+                        .map(|wi| map_window_input(wi, cw, ch, last_dims.0, last_dims.1))
+                        .collect();
+                    if let Err(e) = client.send_inputs(mapped).await {
+                        return SessionEnd::Lost(e.into());
+                    }
+                }
+            }
+        }
+
         if let Some(rx) = commands.as_mut() {
-            while let Ok(cmd) = deferred
-                .pop_front()
-                .map(Ok)
-                .unwrap_or_else(|| rx.try_recv())
-            {
+            // A high-rate mouse must not starve video/audio and health checks.
+            for _ in 0..64 {
+                let Some(cmd) = next_live_command(rx, deferred) else {
+                    break;
+                };
                 if !matches!(
                     &cmd,
                     control::Command::Input { .. } | control::Command::Text { .. }
@@ -3921,6 +4085,19 @@ async fn run_session(
                     tracing::info!(event = "control_command", command = ?cmd, "收到控制命令");
                 }
                 match cmd {
+                    control::Command::Input { event } => {
+                        input_sent += 1;
+                        if input_sent == 1 || input_sent.is_multiple_of(50) {
+                            info!(
+                                event = "input_sent",
+                                count = input_sent,
+                                kind = event.kind_name()
+                            );
+                        }
+                        if let Err(error) = client.send_input(event.to_event()).await {
+                            return SessionEnd::Lost(error.into());
+                        }
+                    }
                     // 实时会话里没有"播放进度/暂停/单步"这回事：这几条只对回放模式有意义。
                     control::Command::Seek { .. }
                     | control::Command::Pause { .. }
@@ -4057,22 +4234,6 @@ async fn run_session(
                             debug!("取消传输：当前没有正在发送的文件");
                         }
                     }
-                    control::Command::Input { event } => {
-                        input_sent += 1;
-                        // 采样而不是逐条记：一条水平拖动就能产生上千条 MouseMove，
-                        // 全记下来会把真正有用的错误信息挤出日志文件。
-                        if input_sent == 1 || input_sent.is_multiple_of(50) {
-                            info!(
-                                event = "input_sent",
-                                count = input_sent,
-                                kind = event.kind_name(),
-                                "键鼠事件已回传给被控端"
-                            );
-                        }
-                        if let Err(e) = client.send_input(event.to_event()).await {
-                            warn!(error = %e, "键鼠事件发送失败");
-                        }
-                    }
                     control::Command::Text { text } => {
                         if !client.supports_text_input() {
                             warn!("被控端未声明文本注入能力，忽略本次输入");
@@ -4131,108 +4292,111 @@ async fn run_session(
             }
         }
 
-        // 文件上传进度：主循环 200 ms 一轮，正好满足 200–500 ms 一条的要求。
-        pump_upload_events(client, &mut active_upload, args.ipc_stdout);
+        if last_idle_poll.elapsed() >= CLIPBOARD_POLL {
+            last_idle_poll = std::time::Instant::now();
+            // 文件上传进度：主循环 200 ms 一轮，正好满足 200–500 ms 一条的要求。
+            pump_upload_events(client, &mut active_upload, args.ipc_stdout);
 
-        // 事件之间的空档：本地剪贴板有变化就发过去。
-        if let Some(clip) = clipboard.as_ref() {
-            let text = match clip.lock() {
-                Ok(mut g) => {
-                    let ClipboardShared { cb, state, .. } = &mut *g;
-                    state.poll(cb.as_ref())
-                }
-                Err(_) => None,
-            };
-            if let Some(text) = text {
-                if let Err(e) = client.send_clipboard(text).await {
-                    // 剪贴板是旁路功能：发不出去（比如超长文本）只该记一笔，
-                    // 不能因为一行粘贴就把整条画面链路拆掉。
-                    warn!(
-                        event = "clipboard_send_skipped",
-                        error = %e,
-                        "剪贴板文本发送失败，跳过本次（不影响画面）"
-                    );
-                }
-            } else if client.supports_clipboard_image() {
-                // 文本没变化时才看图片：一次剪贴板只装一种内容，反过来会让刚复制的
-                // 文字被上一张图顶掉。
-                let image = match clip.lock() {
+            // 事件之间的空档：本地剪贴板有变化就发过去。
+            if let Some(clip) = clipboard.as_ref() {
+                let text = match clip.lock() {
                     Ok(mut g) => {
-                        let ClipboardShared {
-                            cb, state, images, ..
-                        } = &mut *g;
-                        // 对端不支持图片时连读都不读：轮询要扫整幅像素，白扫一遍没意义。
-                        if *images {
-                            state.poll_image(cb.as_ref())
-                        } else {
-                            None
-                        }
+                        let ClipboardShared { cb, state, .. } = &mut *g;
+                        state.poll(cb.as_ref())
                     }
                     Err(_) => None,
                 };
-                // 这里刻意不把「本机复制的文件」发给被控端：路径只在发送方机器上有效，写进对端剪贴板也粘不出任何东西。
-                // 真正有用的是先把文件传过去（--send-file），再把**对端路径**写进对端剪贴板。
-                if let Some(image) = image {
-                    let fingerprint =
-                        format!("{:016x}", hrafnspan_clipboard::image_fingerprint(&image));
-                    // 剪贴板里放一张 4K 截图很常见：3840x2160 的 BGRA 是 31.6 MiB，超过协议上限 12 MiB。
-                    // 这时先按 2x2 盒式降采样缩到放得下再发，并把真实尺寸告诉对端。
-                    let (send_w, send_h, send_px) = if image.bgra.len()
-                        > hrafnspan_proto::MAX_CLIPBOARD_IMAGE_BYTES
-                        || image.width > hrafnspan_proto::MAX_CLIPBOARD_IMAGE_DIM
-                        || image.height > hrafnspan_proto::MAX_CLIPBOARD_IMAGE_DIM
-                    {
-                        let fitted = hrafnspan_clipboard::fit_image(
-                            image.width,
-                            image.height,
-                            image.bgra,
-                            hrafnspan_proto::MAX_CLIPBOARD_IMAGE_BYTES,
-                            hrafnspan_proto::MAX_CLIPBOARD_IMAGE_DIM,
-                        );
-                        info!(
-                            event = "clipboard_image_scaled",
-                            from_width = image.width,
-                            from_height = image.height,
-                            width = fitted.0,
-                            height = fitted.1,
-                            "剪贴板图片超出协议上限，已降采样后再发"
-                        );
-                        fitted
-                    } else {
-                        (image.width, image.height, image.bgra)
-                    };
-                    let sent = client.send_clipboard_image(send_w, send_h, send_px).await;
-                    match sent {
-                        // 本机剪贴板里放整屏截图时会超过协议上限被拒收，直接 return Lost 会让画面刚建立就断、控制端只看到「反复重连」；图片同步失败必须降级为告警。
-                        Err(e) => warn!(
-                            event = "clipboard_image_skipped",
-                            width = image.width,
-                            height = image.height,
+                if let Some(text) = text {
+                    if let Err(e) = client.send_clipboard(text).await {
+                        // 剪贴板是旁路功能：发不出去（比如超长文本）只该记一笔，
+                        // 不能因为一行粘贴就把整条画面链路拆掉。
+                        warn!(
+                            event = "clipboard_send_skipped",
                             error = %e,
-                            "剪贴板图片超出限制，跳过本次（不影响画面）"
-                        ),
-                        Ok(()) => info!(
-                            event = "clipboard_image_sent",
-                            width = send_w,
-                            height = send_h,
-                            fingerprint = %fingerprint,
-                            "已发送剪贴板图片"
-                        ),
+                            "剪贴板文本发送失败，跳过本次（不影响画面）"
+                        );
+                    }
+                } else if client.supports_clipboard_image() {
+                    // 文本没变化时才看图片：一次剪贴板只装一种内容，反过来会让刚复制的
+                    // 文字被上一张图顶掉。
+                    let image = match clip.lock() {
+                        Ok(mut g) => {
+                            let ClipboardShared {
+                                cb, state, images, ..
+                            } = &mut *g;
+                            // 对端不支持图片时连读都不读：轮询要扫整幅像素，白扫一遍没意义。
+                            if *images {
+                                state.poll_image(cb.as_ref())
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    // 这里刻意不把「本机复制的文件」发给被控端：路径只在发送方机器上有效，写进对端剪贴板也粘不出任何东西。
+                    // 真正有用的是先把文件传过去（--send-file），再把**对端路径**写进对端剪贴板。
+                    if let Some(image) = image {
+                        let fingerprint =
+                            format!("{:016x}", hrafnspan_clipboard::image_fingerprint(&image));
+                        // 剪贴板里放一张 4K 截图很常见：3840x2160 的 BGRA 是 31.6 MiB，超过协议上限 12 MiB。
+                        // 这时先按 2x2 盒式降采样缩到放得下再发，并把真实尺寸告诉对端。
+                        let (send_w, send_h, send_px) = if image.bgra.len()
+                            > hrafnspan_proto::MAX_CLIPBOARD_IMAGE_BYTES
+                            || image.width > hrafnspan_proto::MAX_CLIPBOARD_IMAGE_DIM
+                            || image.height > hrafnspan_proto::MAX_CLIPBOARD_IMAGE_DIM
+                        {
+                            let fitted = hrafnspan_clipboard::fit_image(
+                                image.width,
+                                image.height,
+                                image.bgra,
+                                hrafnspan_proto::MAX_CLIPBOARD_IMAGE_BYTES,
+                                hrafnspan_proto::MAX_CLIPBOARD_IMAGE_DIM,
+                            );
+                            info!(
+                                event = "clipboard_image_scaled",
+                                from_width = image.width,
+                                from_height = image.height,
+                                width = fitted.0,
+                                height = fitted.1,
+                                "剪贴板图片超出协议上限，已降采样后再发"
+                            );
+                            fitted
+                        } else {
+                            (image.width, image.height, image.bgra)
+                        };
+                        let sent = client.send_clipboard_image(send_w, send_h, send_px).await;
+                        match sent {
+                            // 本机剪贴板里放整屏截图时会超过协议上限被拒收，直接 return Lost 会让画面刚建立就断、控制端只看到「反复重连」；图片同步失败必须降级为告警。
+                            Err(e) => warn!(
+                                event = "clipboard_image_skipped",
+                                width = image.width,
+                                height = image.height,
+                                error = %e,
+                                "剪贴板图片超出限制，跳过本次（不影响画面）"
+                            ),
+                            Ok(()) => info!(
+                                event = "clipboard_image_sent",
+                                width = send_w,
+                                height = send_h,
+                                fingerprint = %fingerprint,
+                                "已发送剪贴板图片"
+                            ),
+                        }
                     }
                 }
             }
-        }
 
-        // 上行语音：每轮把攒下的包发出去。只 try_recv、不等包——
-        // 语音晚一轮最多晚 200 ms，而画面和心跳一秒都不能停。
-        if let Some(v) = voice.as_mut() {
-            while let Some(f) = v.try_recv() {
-                match client.send_voice_frame(f).await {
-                    Ok(()) => v.packets += 1,
-                    Err(e) => {
-                        v.dropped += 1;
-                        if v.dropped <= 3 {
-                            debug!(error = %e, "语音包发送失败");
+            // 上行语音：每轮把攒下的包发出去。只 try_recv、不等包——
+            // 语音晚一轮最多晚 200 ms，而画面和心跳一秒都不能停。
+            if let Some(v) = voice.as_mut() {
+                while let Some(f) = v.try_recv() {
+                    match client.send_voice_frame(f).await {
+                        Ok(()) => v.packets += 1,
+                        Err(e) => {
+                            v.dropped += 1;
+                            if v.dropped <= 3 {
+                                debug!(error = %e, "语音包发送失败");
+                            }
                         }
                     }
                 }
@@ -5194,10 +5358,13 @@ fn session_route(args: &Args, route: rendezvous::Route, turn_configured: bool) -
     rendezvous::RouteKind::from(route).as_str()
 }
 
+const PRESENCE_LOOKUP_COOLDOWN: Duration = Duration::from_secs(30);
+
 struct PresenceFallback {
     server: String,
     identity: std::sync::Arc<hrafnspan_auth::ClientIdentity>,
     target: [u8; 16],
+    last_lookup: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
 }
 
 impl PresenceFallback {
@@ -5237,47 +5404,68 @@ impl PresenceFallback {
             server,
             identity: std::sync::Arc::new(identity),
             target,
+            last_lookup: std::sync::Mutex::new(None),
         }))
     }
 
     async fn plan(&self, cached: &str) -> rendezvous::Plan {
-        let server = self.server.clone();
-        let identity = std::sync::Arc::clone(&self.identity);
-        let target = self.target;
-        let lookup = tokio::task::spawn_blocking(move || {
-            hrafnspan_signal::presence::PresenceClient::with_timeout(
-                &server,
-                Duration::from_secs(2),
-            )
-            .lookup(identity.as_ref(), &target)
-        })
-        .await;
+        let cached_endpoints = self.last_lookup.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < PRESENCE_LOOKUP_COOLDOWN)
+                .map(|(_, eps)| eps.clone())
+        });
+        let raw_endpoints = if let Some(eps) = cached_endpoints {
+            eps
+        } else {
+            let server = self.server.clone();
+            let identity = std::sync::Arc::clone(&self.identity);
+            let target = self.target;
+            let lookup = tokio::task::spawn_blocking(move || {
+                hrafnspan_signal::presence::PresenceClient::with_timeout(
+                    &server,
+                    Duration::from_secs(2),
+                )
+                .lookup(identity.as_ref(), &target)
+            })
+            .await;
+            match lookup {
+                Ok(Ok(ack)) => {
+                    if let Ok(mut guard) = self.last_lookup.lock() {
+                        *guard = Some((std::time::Instant::now(), ack.endpoints.clone()));
+                    }
+                    ack.endpoints
+                }
+                Ok(Err(err)) => {
+                    if let Ok(mut guard) = self.last_lookup.lock() {
+                        *guard = Some((std::time::Instant::now(), Vec::new()));
+                    }
+                    warn!(
+                        event = "presence_lookup_failed",
+                        reason = err.reason(),
+                        "未能取得已配对设备的最新地址"
+                    );
+                    Vec::new()
+                }
+                Err(err) => {
+                    warn!(event = "presence_lookup_failed", error = %err, "设备地址查询任务失败");
+                    Vec::new()
+                }
+            }
+        };
         let mut plan = rendezvous::Plan::new();
-        match lookup {
-            Ok(Ok(ack)) => {
-                // 同一个旧地址已经失败过，这一轮只尝试新候选。
-                let cached = cached.parse::<std::net::SocketAddr>().ok();
-                let endpoints = ack
-                    .endpoints
-                    .into_iter()
-                    .filter(|endpoint| {
-                        endpoint
-                            .parse::<std::net::SocketAddr>()
-                            .is_ok_and(|addr| Some(addr) != cached)
-                    })
-                    .collect::<Vec<_>>();
-                rendezvous::push_presence(&mut plan, &endpoints);
-            }
-            Ok(Err(err)) => {
-                warn!(
-                    event = "presence_lookup_failed",
-                    reason = err.reason(),
-                    "未能取得已配对设备的最新地址"
-                );
-            }
-            Err(err) => {
-                warn!(event = "presence_lookup_failed", error = %err, "设备地址查询任务失败");
-            }
+        if !raw_endpoints.is_empty() {
+            // 同一个旧地址已经失败过，这一轮只尝试新候选。
+            let cached = cached.parse::<std::net::SocketAddr>().ok();
+            let endpoints = raw_endpoints
+                .into_iter()
+                .filter(|endpoint| {
+                    endpoint
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|addr| Some(addr) != cached)
+                })
+                .collect::<Vec<_>>();
+            rendezvous::push_presence(&mut plan, &endpoints);
         }
         plan.finish()
     }
@@ -5795,10 +5983,51 @@ fn run_probe_stun(server: &str, physical_only: bool) -> Result<()> {
     }
 }
 
+fn build_punch_config(
+    args: &Args,
+    relay_token: Option<String>,
+) -> Result<Option<hrafnspan_relay::PunchConfig>> {
+    let extra = parse_punch_extra(args.punch_extra.as_deref())?;
+    let punch = match (&args.relay, &args.stun) {
+        (Some(_), Some(stun)) => {
+            let mut cfg = hrafnspan_relay::PunchConfig::with_stun(stun);
+            if let Some(alt) = args.stun_alt.clone() {
+                cfg = cfg.with_stun_alt(alt);
+            }
+            cfg.extra = extra.clone();
+            cfg.physical_only = args.physical_only;
+            cfg.relay_token = relay_token.clone();
+            Some(cfg)
+        }
+        (None, _) if args.account_session || args.account_base.is_some() => {
+            let mut cfg = hrafnspan_relay::PunchConfig::with_stun(
+                args.stun
+                    .as_deref()
+                    .unwrap_or(hrafnspan_punch::invitation::ACCOUNT_STUN),
+            );
+            cfg.stun_alt = args.stun_alt.clone();
+            cfg.extra = extra.clone();
+            cfg.physical_only = args.physical_only;
+            Some(cfg)
+        }
+        (None, Some(_)) if args.offline_offer.is_some() => None,
+        (None, Some(_)) => anyhow::bail!("--stun 只在账号、中继模式或离线配对时使用"),
+        _ => None,
+    };
+    if punch.is_none() && !extra.is_empty() && args.offline_offer.is_none() {
+        warn!(
+            event = "punch_extra_unused",
+            count = extra.len(),
+            "填了打洞地址但没有本机中继 + STUN，这些地址不参与打洞"
+        );
+    }
+    Ok(punch)
+}
+
 /// 解析 --punch-extra：逗号分隔的额外出口 IP，只写 IP。
 ///
-/// 端口不在这里填：它是 NAT 为打洞套接字分配的，只有本会话 STUN 观测到的那个才有效，由打洞路径按同族映射补齐；带了端口会被拒绝并说明原因，而不是静默忽略。
-/// 上限按协议算：候选行总上限 MAX_CANDIDATES（8），自动候选固定占 2 条（STUN 反射 + 中继选中的本机地址），所以手填最多 6 条——超了必须在这里报错，否则整行会被对端拒绝。
+/// 端口由本会话 STUN 观测和同族映射补齐，手填端口会被拒绝。
+/// 候选总上限为 8，自动候选占 2 条，因此手填最多 6 条。
 fn parse_punch_extra(raw: Option<&str>) -> Result<Vec<hrafnspan_punch::ExtraEgress>> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
@@ -5965,7 +6194,7 @@ async fn main() -> Result<()> {
         );
     }
     let tls_mode = hrafnspan_client::TlsMode::parse(&args.tls).map_err(|e| anyhow::anyhow!(e))?;
-    let transport = if args.punch_only {
+    let transport = if args.punch_only || args.transport == "auto" {
         hrafnspan_client::Transport::Tcp
     } else {
         hrafnspan_client::Transport::parse(&args.transport).map_err(|e| anyhow::anyhow!(e))?
@@ -6046,38 +6275,12 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("tls-pins")),
         ),
         trusted_peer: None,
+        prefer_quic: args.transport == "auto" && !args.punch_only,
         transport,
         relay,
         relay_fallback: None,
-        // 只有中继模式才谈得上打洞：直连本来就已经是直连了。
-        // 手填候选先统一解析：格式错要当场说清楚，而不是等连上了才发现这行根本没用。
-        // 是否生效由 punch 是否存在决定——配了地址却走不到打洞（例如账号模式的中继由服务端下发、且账号模式不参与打洞）只警告不拒绝启动：地址本身没错，只是这条路用不上。
-        punch: {
-            let extra = parse_punch_extra(args.punch_extra.as_deref())?;
-            let punch = match (&args.relay, &args.stun) {
-                (Some(_), Some(stun)) => {
-                    let mut cfg = hrafnspan_relay::PunchConfig::with_stun(stun);
-                    if let Some(alt) = args.stun_alt.clone() {
-                        cfg = cfg.with_stun_alt(alt);
-                    }
-                    cfg.extra = extra.clone();
-                    cfg.physical_only = args.physical_only;
-                    cfg.relay_token = relay_token.clone();
-                    Some(cfg)
-                }
-                (None, Some(_)) if args.offline_offer.is_some() => None,
-                (None, Some(_)) => anyhow::bail!("--stun 只在中继模式或离线配对时使用"),
-                _ => None,
-            };
-            if punch.is_none() && !extra.is_empty() && args.offline_offer.is_none() {
-                warn!(
-                    event = "punch_extra_unused",
-                    count = extra.len(),
-                    "填了打洞地址但没有本机中继 + STUN，这些地址不参与打洞"
-                );
-            }
-            punch
-        },
+        // Account UDP must use the same network settings as relay/offline traversal.
+        punch: build_punch_config(&args, relay_token.clone())?,
         // 打洞 dev：安装级稳定值（与 ipv6 缓存同一层目录）；同一台机器上两条会话必须同 dev，否则中继配对后也认不出来（会假打通）。
         punch_dev: hrafnspan_common::load_or_create_install_id("Hrafnspan"),
         punch_only: args.punch_only,
@@ -6293,7 +6496,10 @@ async fn main() -> Result<()> {
     }
     let mut commands = if args.ipc_stdin {
         info!("已启用 stdin 控制通道（每行一条 JSON 命令）");
-        Some(control::spawn_reader_with_selection(Some(selection)))
+        Some(control::spawn_reader_with_routes(
+            Some(selection),
+            args.fast_input.clone(),
+        ))
     } else {
         None
     };
@@ -7078,6 +7284,100 @@ async fn main() -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn mouse_command_wakes_a_session_without_video() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let mut commands = Some(rx);
+        let mut deferred = std::collections::VecDeque::new();
+        tx.try_send(control::Command::Input {
+            event: control::InputPayload::Move { x: 8, y: 9 },
+        })
+        .unwrap();
+        let work = tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_session_work(
+                std::future::pending::<()>(),
+                &mut commands,
+                &mut deferred,
+                Duration::from_secs(60),
+            ),
+        )
+        .await
+        .expect("input must not wait for a video frame or polling timeout");
+        assert!(matches!(work, SessionWork::Commands));
+        assert_eq!(deferred.len(), 1);
+    }
+
+    #[test]
+    fn drag_coalesces_positions_without_crossing_button_edges() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut deferred = std::collections::VecDeque::new();
+        for x in 0..50 {
+            tx.try_send(control::Command::Input {
+                event: control::InputPayload::Move { x, y: 0 },
+            })
+            .unwrap();
+        }
+        tx.try_send(control::Command::Input {
+            event: control::InputPayload::Down {
+                button: 0,
+                x: 49,
+                y: 0,
+            },
+        })
+        .unwrap();
+        tx.try_send(control::Command::Input {
+            event: control::InputPayload::Move { x: 60, y: 0 },
+        })
+        .unwrap();
+        tx.try_send(control::Command::Input {
+            event: control::InputPayload::Up {
+                button: 0,
+                x: 60,
+                y: 0,
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            next_live_command(&mut rx, &mut deferred),
+            Some(control::Command::Input {
+                event: control::InputPayload::Move { x: 49, .. }
+            })
+        ));
+        assert!(matches!(
+            next_live_command(&mut rx, &mut deferred),
+            Some(control::Command::Input {
+                event: control::InputPayload::Down { .. }
+            })
+        ));
+        assert!(matches!(
+            next_live_command(&mut rx, &mut deferred),
+            Some(control::Command::Input {
+                event: control::InputPayload::Move { x: 60, .. }
+            })
+        ));
+        assert!(matches!(
+            next_live_command(&mut rx, &mut deferred),
+            Some(control::Command::Input {
+                event: control::InputPayload::Up { .. }
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn closed_input_channel_does_not_spin() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        drop(tx);
+        let work = wait_session_work(
+            std::future::pending::<()>(),
+            &mut Some(rx),
+            &mut std::collections::VecDeque::new(),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert!(matches!(work, SessionWork::Closed));
+    }
+
     use super::*;
 
     /// 候选全连不上是可重试的（先起控制端、后起被控端），协议/鉴权错误才是致命的。
@@ -7116,21 +7416,21 @@ mod tests {
     /// 所以字段名或命令名一旦写错就是**静默失效**。这条契约必须用测试钉住。
     #[tokio::test]
     async fn restart_coalesces_codec_changes_and_latest_quality() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut commands = Some(rx);
         let mut cfg = ClientConfig::default();
         for codec in ["hevc", "h264", "hevc"] {
-            tx.send(control::Command::Reconnect {
+            tx.try_send(control::Command::Reconnect {
                 codec: Some(codec.into()),
             })
             .unwrap();
         }
-        tx.send(control::Command::SetBitrate { kbps: 2500 })
+        tx.try_send(control::Command::SetBitrate { kbps: 2500 })
             .unwrap();
-        tx.send(control::Command::SetFps { fps: 24 }).unwrap();
+        tx.try_send(control::Command::SetFps { fps: 24 }).unwrap();
         let mut deferred = std::collections::VecDeque::new();
-        tx.send(control::Command::DisplayModes).unwrap();
-        tx.send(control::Command::Volume { level: 50 }).unwrap();
+        tx.try_send(control::Command::DisplayModes).unwrap();
+        tx.try_send(control::Command::Volume { level: 50 }).unwrap();
         assert_eq!(
             settle_restart(&mut commands, &mut cfg, &mut deferred).await,
             RestartAction::Connect
@@ -7156,9 +7456,9 @@ mod tests {
             (Some(control::Command::Disconnect), RestartAction::Suspend),
             (None, RestartAction::Stop),
         ] {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
             if let Some(command) = command {
-                tx.send(command).unwrap();
+                tx.try_send(command).unwrap();
             }
             drop(tx);
             assert_eq!(
@@ -7175,10 +7475,10 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_command_changes_codec_and_interrupts_backoff() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         let command: control::Command =
             serde_json::from_str(r#"{"cmd":"reconnect","codec":"h265"}"#).unwrap();
-        tx.send(command).unwrap();
+        tx.try_send(command).unwrap();
         let mut commands = Some(rx);
         let mut cfg = ClientConfig::default();
         let stopped = tokio::time::timeout(
@@ -7193,8 +7493,8 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_without_codec_preserves_codec_and_invalid_codec_allows_stop() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tx.send(serde_json::from_str(r#"{"cmd":"reconnect"}"#).unwrap())
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tx.try_send(serde_json::from_str(r#"{"cmd":"reconnect"}"#).unwrap())
             .unwrap();
         let mut commands = Some(rx);
         let mut cfg = ClientConfig {
@@ -7203,18 +7503,18 @@ mod tests {
         };
         assert!(!wait_or_stop(&mut commands, Some(60_000), &mut cfg).await);
         assert_eq!(cfg.codec, CodecId::H265AnnexB);
-        tx.send(control::Command::Reconnect {
+        tx.try_send(control::Command::Reconnect {
             codec: Some("invalid".into()),
         })
         .unwrap();
-        tx.send(control::Command::Stop).unwrap();
+        tx.try_send(control::Command::Stop).unwrap();
         assert!(wait_or_stop(&mut commands, Some(60_000), &mut cfg).await);
         assert_eq!(cfg.codec, CodecId::H265AnnexB);
     }
 
     #[tokio::test]
     async fn suspended_session_waits_for_resume_and_applies_quality() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut commands = Some(rx);
         let mut cfg = ClientConfig::default();
         let mut waiting = Box::pin(wait_or_stop(&mut commands, None, &mut cfg));
@@ -7223,10 +7523,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        tx.send(control::Command::SetFps { fps: 30 }).unwrap();
-        tx.send(control::Command::SetBitrate { kbps: 4000 })
+        tx.try_send(control::Command::SetFps { fps: 30 }).unwrap();
+        tx.try_send(control::Command::SetBitrate { kbps: 4000 })
             .unwrap();
-        tx.send(control::Command::Reconnect { codec: None })
+        tx.try_send(control::Command::Reconnect { codec: None })
             .unwrap();
         assert!(!waiting.await);
         assert_eq!(cfg.fps, 30);
@@ -7235,7 +7535,7 @@ mod tests {
 
     #[tokio::test]
     async fn suspended_session_stops_when_its_command_pipe_closes() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         drop(tx);
         let mut commands = Some(rx);
         assert!(wait_or_stop(&mut commands, None, &mut ClientConfig::default()).await);
@@ -7633,5 +7933,61 @@ mod clipboard_policy_tests {
     fn describe_lists_all_three_kinds() {
         let d = ClipboardPolicy::from_switches(true, false, true).describe();
         assert_eq!(d, "text=true image=false files=true");
+    }
+}
+
+#[cfg(test)]
+mod account_punch_settings_tests {
+    use super::*;
+    #[test]
+    fn account_settings_reach_udp_preparation() {
+        let args = Args::try_parse_from([
+            "viewer",
+            "--account-session",
+            "--account-target",
+            "device",
+            "--stun",
+            "stun.example.com:3478",
+            "--stun-alt",
+            "alternate.example.com:3478",
+            "--physical-only",
+            "--punch-extra",
+            "203.0.113.5#nat3",
+        ])
+        .unwrap();
+        let cfg = build_punch_config(&args, None).unwrap().unwrap();
+        assert_eq!(cfg.stun.as_deref(), Some("stun.example.com:3478"));
+        assert_eq!(cfg.stun_alt.as_deref(), Some("alternate.example.com:3478"));
+        assert!(cfg.physical_only);
+        assert_eq!(cfg.extra.len(), 1);
+    }
+    #[test]
+    fn account_physical_only_works_without_explicit_stun() {
+        let args = Args::try_parse_from([
+            "viewer",
+            "--account-session",
+            "--account-target",
+            "device",
+            "--physical-only",
+        ])
+        .unwrap();
+        let cfg = build_punch_config(&args, None).unwrap().unwrap();
+        assert!(cfg.physical_only);
+        assert_eq!(
+            cfg.stun.as_deref(),
+            Some(hrafnspan_punch::invitation::ACCOUNT_STUN)
+        );
+    }
+    #[test]
+    fn plain_direct_connection_still_rejects_irrelevant_stun() {
+        let args = Args::try_parse_from([
+            "viewer",
+            "--connect",
+            "127.0.0.1:9500",
+            "--stun",
+            "example.com:3478",
+        ])
+        .unwrap();
+        assert!(build_punch_config(&args, None).is_err());
     }
 }

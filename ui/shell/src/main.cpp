@@ -331,15 +331,8 @@ int main(int argc, char *argv[])
     // 事件循环不转，singleShot 会被推迟，扫描本身是独立子进程、不依赖窗口建好，第一轮落在 0 s。
     if (app.arguments().contains(QStringLiteral("--auto-scan")))
         bridge.setAutoScan(true);
-    // 共享内存直传默认关：4K 合成源上它把整帧 memcpy 换成 createTextureFromImage，后者自己也要拷像素进上传缓冲区，端到端没有净收益；
-    // --zero-copy on 打开做对照，也是将来接真零拷贝的地基。
-    const QString zeroCopyArg = argValue(app.arguments(), QStringLiteral("--zero-copy"));
-    if (zeroCopyArg.compare(QLatin1String("on"), Qt::CaseInsensitive) == 0) {
-        bridge.setZeroCopy(true);
-    } else if (!zeroCopyArg.isEmpty() && zeroCopyArg.compare(QLatin1String("off"), Qt::CaseInsensitive) != 0) {
-        qWarning("--zero-copy 只认 on/off（收到 \"%s\"），按默认 off 处理", qPrintable(zeroCopyArg));
-    }
-    qInfo("zero-copy: %s (surface attached by QML)", bridge.zeroCopy() ? "on" : "off");
+    // Shared-memory texture upload is the normal display path.
+    bridge.setZeroCopy(true);
     // GPU 零拷贝：控制端解码器写进带 NT 句柄的 BGRA 纹理，渲染线程 DuplicateHandle + OpenSharedResource1 直接采样，像素不过 CPU。
     // 默认关：依赖 D3D11 后端与私有 QRhi 接口，且解码器必须与本进程在同一块显卡上。
     const QString gpuArg = argValue(app.arguments(), QStringLiteral("--gpu-zerocopy"));
@@ -381,9 +374,7 @@ int main(int argc, char *argv[])
             syncHostAccount();
     });
     QTimer accountDevicesPoll;
-    accountDevicesPoll.setInterval(15'000);
-    QObject::connect(&accountDevicesPoll, &QTimer::timeout, &account, &AccountBridge::refresh);
-    accountDevicesPoll.start();
+    accountDevicesPoll.setInterval(120'000);
     engine.rootContext()->setContextProperty(QStringLiteral("host"), &host);
     // 三个桥的构造（读设置、查服务状态、探测控制端路径）都在这之前完成。
     clock.mark("bridges");
@@ -552,6 +543,7 @@ int main(int argc, char *argv[])
                 selectTimer->start();
             }
         }
+        const QString accImport = argValue(app.arguments(), QStringLiteral("--account-import"));
         if (!accPassword.isEmpty()) {
             // 日志只写服务器与是否自动选设备：密码绝不能出现在任何一行日志里。
             qInfo("account: automation login server=%s select=%d", qPrintable(accServer),
@@ -560,11 +552,15 @@ int main(int argc, char *argv[])
                 account.login(accServer, accEmail, accPassword, accTotp);
             });
         } else if (account.signedIn()) {
-            // 上次登录还在（cookie 由控制端按身份目录保存）：进页面就 refreshAll（两条命令串行，同时发第二条会被杀掉）。
-            QTimer::singleShot(400, &account, [&account]() { account.refreshAll(); });
+            // 上次登录还在（cookie 由控制端按身份目录保存）：仅在需要自动导入时拉全表，平时只刷 /api/devices。
+            QTimer::singleShot(400, &account, [&account, needTable = !accImport.isEmpty()]() {
+                if (needTable)
+                    account.refreshAll();
+                else
+                    account.refresh();
+            });
         }
         // --account-import <逗号分隔 id>：设备表读完就导入，与界面「勾选 → 导入所选」走同一个 importDevices。
-        const QString accImport = argValue(app.arguments(), QStringLiteral("--account-import"));
         if (!accImport.isEmpty()) {
             // 不能只挂单次 accountDevicesChanged：启动清登录态也会发一次（0 台），单次连接会被吃掉；改常连接 + 一次性标记。
             auto importDone = std::make_shared<bool>(false);
@@ -649,6 +645,28 @@ int main(int argc, char *argv[])
         QObject::connect(window, &QWindow::visibilityChanged, window,
                          [&winEvents, window]() { winEvents.syncWindowFrame(window); });
         QTimer::singleShot(150, window, [&winEvents, window]() { winEvents.syncWindowFrame(window); });
+
+        // 账号设备列表仅在窗口可见、未最小化且未处于串流会话时低频刷新（120s）；回到前台或会话结束时按需补刷。
+        QObject::connect(&accountDevicesPoll, &QTimer::timeout, &account, [&account, &bridge, window]() {
+            if (!account.signedIn() || bridge.running())
+                return;
+            if (!window->isVisible() || window->windowState() == Qt::WindowMinimized)
+                return;
+            account.refresh();
+        });
+        QObject::connect(window, &QWindow::visibleChanged, &account, [&account, &bridge, window](bool visible) {
+            if (visible && !bridge.running() && window->windowState() != Qt::WindowMinimized)
+                account.refreshIfStale(30'000);
+        });
+        QObject::connect(window, &QWindow::windowStateChanged, &account, [&account, &bridge, window](Qt::WindowState state) {
+            if (window->isVisible() && state != Qt::WindowMinimized && !bridge.running())
+                account.refreshIfStale(30'000);
+        });
+        QObject::connect(&bridge, &ViewerBridge::runningChanged, &account, [&account, &bridge, window]() {
+            if (!bridge.running() && window->isVisible() && window->windowState() != Qt::WindowMinimized)
+                account.refreshIfStale(30'000);
+        });
+        accountDevicesPoll.start();
     }
     {
         auto firstFrameLogged = std::make_shared<std::atomic<bool>>(false);

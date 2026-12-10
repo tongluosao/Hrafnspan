@@ -46,8 +46,7 @@ use hrafnspan_proto::{
     MIN_BITRATE_KBPS,
 };
 use hrafnspan_tls::{Accepted, TlsIdentity};
-use hrafnspan_transport::{BoxedStream, Connection, Listener, Writer};
-use tokio::io::WriteHalf;
+use hrafnspan_transport::{BoxedStream, Connection, Listener};
 
 #[derive(Parser, Debug)]
 #[command(name = "hrafnspan-agent", about = "Hrafnspan 被控端")]
@@ -162,8 +161,8 @@ struct Args {
     #[arg(long, default_value = "auto")]
     tls: String,
 
-    /// 数据面传输：tcp（默认，可叠加 TLS）或 quic（UDP，视频走 datagram）。
-    #[arg(long, default_value = "tcp")]
+    /// 数据面传输：auto（默认，同时监听 TCP/QUIC）/ tcp / quic。
+    #[arg(long, default_value = "auto")]
     transport: String,
 
     /// QUIC 拥塞控制算法：bbr（默认，抗随机丢包）/ cubic / reno。
@@ -282,7 +281,7 @@ struct Args {
     pacing: String,
 
     /// 采集与编码两级流水：on（默认）/ off。
-    /// on：采集线程只取帧，最新帧进 1 槽队列（满则丢最旧），编码线程取最新帧就编，帧率上限从 1/(cap+enc) 变成 1/max。
+    /// on：CPU 帧进入 1 槽最新帧队列，采集与编码重叠；共享 D3D11 设备的 GPU 帧始终在编码线程采集，避免驱动互锁。
     #[arg(long, default_value = "on")]
     pipeline: String,
 
@@ -485,7 +484,7 @@ enum Transport {
 impl Transport {
     fn parse(s: &str) -> Result<Self> {
         match s {
-            "tcp" | "tls" => Ok(Self::Tcp),
+            "auto" | "tcp" | "tls" => Ok(Self::Tcp),
             "quic" | "udp" => Ok(Self::Quic),
             other => anyhow::bail!("--transport 只接受 tcp / quic，收到: {other}"),
         }
@@ -504,6 +503,7 @@ type AcceptedConnection = (
 enum Acceptor {
     Tcp {
         listener: Listener,
+        quic: Option<hrafnspan_quic::quinn::Endpoint>,
         tls: Option<Arc<rustls::ServerConfig>>,
         require_tls: bool,
     },
@@ -797,9 +797,20 @@ impl Acceptor {
         match self {
             Self::Tcp {
                 listener,
+                quic,
                 tls,
                 require_tls,
             } => {
+                if let Some(endpoint) = quic {
+                    return tokio::select! {
+                        result = async {
+                            let (tcp, peer) = listener.accept_tcp().await.context("接受连接失败")?;
+                            let (conn, encrypted) = wrap_tls(tcp, tls.clone(), *require_tls, Duration::from_secs(5)).await?;
+                            Ok((conn, peer, None, encrypted, false))
+                        } => result,
+                        result = accept_quic(endpoint) => result,
+                    };
+                }
                 let (tcp, peer) = listener.accept_tcp().await.context("接受连接失败")?;
                 let (conn, encrypted) =
                     wrap_tls(tcp, tls.clone(), *require_tls, Duration::from_secs(5)).await?;
@@ -937,6 +948,21 @@ impl Acceptor {
             }
         }
     }
+}
+
+async fn accept_quic(endpoint: &hrafnspan_quic::quinn::Endpoint) -> Result<AcceptedConnection> {
+    let incoming = endpoint.accept().await.context("QUIC endpoint closed")?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let peer = incoming.remote_address();
+        let conn = incoming.await.context("QUIC handshake failed")?;
+        let ctrl = hrafnspan_quic::accept_control(&conn)
+            .await
+            .context("QUIC control stream failed")?;
+        info!(%peer, "控制端已连接（QUIC）");
+        Ok((ctrl, peer, Some(conn), false, false))
+    })
+    .await
+    .context("QUIC acceptance timeout")?
 }
 
 /// 账号模式参数校验：要么 base/email/password 三项齐，要么一项都不给。
@@ -1123,8 +1149,11 @@ fn link_code_endpoints_with_upnp(
     endpoints
 }
 
-/// presence 上报周期：60 秒心跳，服务端 TTL 180 秒，容两次漏报。
-const PRESENCE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// presence 默认上报周期（作为服务端未给 expires_at 时的回落值）；配对成功时会立即补报。
+const PRESENCE_REPORT_INTERVAL: Duration = Duration::from_secs(120);
+const PRESENCE_REPORT_MIN: Duration = Duration::from_secs(60);
+const PRESENCE_REPORT_MAX: Duration = Duration::from_secs(600);
+const PRESENCE_EMPTY_ALLOW_WAIT: Duration = Duration::from_secs(300);
 
 /// `--presence` 的开关语义：空串与 off 都表示关闭（默认关闭）。
 fn parse_presence_url(raw: Option<&str>) -> Option<String> {
@@ -1256,8 +1285,8 @@ impl hrafnspan_signal::presence::PresenceKey for PresenceKeyOf {
     }
 }
 
-/// 起 presence 上报任务：启动立刻报一次，之后每 60 秒一次；配对成功（trusted/ 落盘）
-/// 时立即补报一次，别让刚配好的控制端等满一个心跳。
+/// 起 presence 上报任务：启动若已有信任列表则立刻报一次，之后按服务端 TTL 自适应续期；
+/// 信任列表为空时不浪费请求，配对成功（trusted/ 落盘）时立即补报一次。
 fn start_presence_reporter(
     url: String,
     auth: Arc<auth::AuthContext>,
@@ -1272,9 +1301,10 @@ fn start_presence_reporter(
         event = "presence_start",
         url = %url,
         port,
-        "presence 上报已启用（每 60 秒 + 配对成功后立即一次）"
+        "presence 上报已启用（按服务端 TTL 自适应续期 + 配对成功后立即上报）"
     );
     tokio::spawn(async move {
+        let mut fail_streak: u32 = 0;
         loop {
             // ureq 是阻塞客户端：扔进 blocking 池，心跳失败也不能占住数据面的 tokio 线程。
             let job_client = Arc::clone(&client);
@@ -1292,18 +1322,47 @@ fn start_presence_reporter(
                 )
             })
             .await;
-            if let Err(err) = joined {
-                warn!(
-                    event = "presence_report",
-                    ok = false,
-                    reason = "join_failed",
-                    error = %err,
-                    "presence 上报任务异常"
-                );
-            }
+            let wait = match joined {
+                Ok(PresenceReportOutcome::SkippedEmptyAllow) => {
+                    fail_streak = 0;
+                    PRESENCE_EMPTY_ALLOW_WAIT
+                }
+                Ok(PresenceReportOutcome::Reported(ttl)) => {
+                    fail_streak = 0;
+                    ttl.unwrap_or(PRESENCE_REPORT_INTERVAL)
+                }
+                Ok(PresenceReportOutcome::Failed {
+                    retry_after_secs,
+                    fatal,
+                }) => {
+                    fail_streak = fail_streak.saturating_add(1).min(4);
+                    if fatal {
+                        PRESENCE_REPORT_MAX
+                    } else if let Some(secs) = retry_after_secs {
+                        Duration::from_secs(u64::from(secs))
+                            .clamp(PRESENCE_REPORT_MIN, PRESENCE_REPORT_MAX)
+                    } else {
+                        let mult = 1u64 << (fail_streak - 1);
+                        (PRESENCE_REPORT_MIN * mult as u32).min(PRESENCE_REPORT_MAX)
+                    }
+                }
+                Err(err) => {
+                    fail_streak = fail_streak.saturating_add(1).min(4);
+                    warn!(
+                        event = "presence_report",
+                        ok = false,
+                        reason = "join_failed",
+                        error = %err,
+                        "presence 上报任务异常"
+                    );
+                    let mult = 1u64 << (fail_streak - 1);
+                    (PRESENCE_REPORT_MIN * mult as u32).min(PRESENCE_REPORT_MAX)
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(PRESENCE_REPORT_INTERVAL) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = paired.notified() => {
+                    fail_streak = 0;
                     info!(
                         event = "presence_report_trigger",
                         reason = "paired",
@@ -1315,6 +1374,34 @@ fn start_presence_reporter(
     });
 }
 
+enum PresenceReportOutcome {
+    SkippedEmptyAllow,
+    Reported(Option<Duration>),
+    Failed {
+        retry_after_secs: Option<u32>,
+        fatal: bool,
+    },
+}
+
+fn adaptive_presence_wait(expires_at: Option<i64>) -> Option<Duration> {
+    let raw = expires_at?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    // 兼容毫秒（> 10^10）与秒两种服务端返回格式。
+    let remaining_ms = if raw > 10_000_000_000 {
+        raw - now_ms
+    } else {
+        raw * 1000 - now_ms
+    };
+    if remaining_ms <= 0 {
+        return None;
+    }
+    let next = Duration::from_millis((remaining_ms as u64) * 7 / 10);
+    Some(next.clamp(PRESENCE_REPORT_MIN, PRESENCE_REPORT_MAX))
+}
+
 /// 一次上报：现读 allow（trusted/ 目录）与端点，签名发出；成功失败都落一行日志。
 fn report_presence_once(
     client: &hrafnspan_signal::presence::PresenceClient,
@@ -1323,7 +1410,7 @@ fn report_presence_once(
     port: u16,
     loopback_only: bool,
     upnp: &direct_upnp::Shared,
-) {
+) -> PresenceReportOutcome {
     // allow 每项都要带公钥：服务端只收 {id, pubkey}，pubkey 就是 trusted/ 里存的那把。
     let allow: Vec<hrafnspan_signal::presence::AllowedClient> = match auth::list_trusted(data_dir) {
         Ok(list) => list
@@ -1344,12 +1431,19 @@ fn report_presence_once(
                 error = %err,
                 "读取已信任控制端失败，跳过本次上报"
             );
-            return;
+            return PresenceReportOutcome::Failed {
+                retry_after_secs: None,
+                fatal: false,
+            };
         }
     };
+    if allow.is_empty() {
+        debug!("trusted/ 为空，跳过无意义 presence 上报（配对后自动唤醒）");
+        return PresenceReportOutcome::SkippedEmptyAllow;
+    }
     let endpoints = with_upnp_endpoint(presence_endpoints(port, loopback_only), upnp.snapshot());
     // 一个可拨号端点都没有时不要上报：服务端收到空列表会 400 invalid_endpoints，
-    // 每 60 秒刷一条失败日志毫无信息量。只监听回环（--listen 127.0.0.1）就是这种情况。
+    // 每轮刷一条失败日志毫无信息量。只监听回环（--listen 127.0.0.1）就是这种情况。
     if endpoints.is_empty() {
         warn!(
             event = "presence_report",
@@ -1359,20 +1453,28 @@ fn report_presence_once(
             loopback_only,
             "没有可拨号端点（只监听回环？）：跳过本次上报"
         );
-        return;
+        return PresenceReportOutcome::Failed {
+            retry_after_secs: None,
+            fatal: false,
+        };
     }
     let request = hrafnspan_signal::presence::ReportRequest::new(endpoints, allow);
     let count = request.endpoints.len();
     let allow_count = request.allow.len();
     let key = PresenceKeyOf(Arc::clone(auth_ctx));
     match client.report(&key, &request) {
-        Ok(_) => info!(
-            event = "presence_report",
-            ok = true,
-            count,
-            allow = allow_count,
-            "presence 上报成功"
-        ),
+        Ok(ack) => {
+            let next_wait = adaptive_presence_wait(ack.expires_at);
+            info!(
+                event = "presence_report",
+                ok = true,
+                count,
+                allow = allow_count,
+                next_secs = next_wait.unwrap_or(PRESENCE_REPORT_INTERVAL).as_secs(),
+                "presence 上报成功"
+            );
+            PresenceReportOutcome::Reported(next_wait)
+        }
         Err(err) => {
             if let hrafnspan_signal::presence::PresenceError::Conflict {
                 registered_fingerprint,
@@ -1391,6 +1493,21 @@ fn report_presence_once(
                 error = %err,
                 "presence 上报失败"
             );
+            let retry_after_secs = match &err {
+                hrafnspan_signal::presence::PresenceError::RateLimited {
+                    retry_after_seconds,
+                } => *retry_after_seconds,
+                _ => None,
+            };
+            let fatal = matches!(
+                err,
+                hrafnspan_signal::presence::PresenceError::Conflict { .. }
+                    | hrafnspan_signal::presence::PresenceError::Unauthorized
+            );
+            PresenceReportOutcome::Failed {
+                retry_after_secs,
+                fatal,
+            }
         }
     }
 }
@@ -1580,15 +1697,64 @@ struct EncodedOut {
 
 /// 单帧发送失败。
 /// 区分致命与丢帧：QUIC datagram 拥塞只丢帧，TCP 写失败意味着控制面断了。
+struct AbortTask(tokio::task::JoinHandle<()>);
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct SendFailure {
     fatal: bool,
     message: String,
 }
 
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        // SAFETY: Win32 multimedia timer API; paired with timeEndPeriod(1) in Drop.
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            // SAFETY: Matches successful timeBeginPeriod(1) in acquire().
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResTimerGuard;
+
+#[cfg(not(windows))]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
 /// 把一帧发出去：QUIC 走 datagram，TCP 走控制面分片。
 async fn send_encoded(
     quic_conn: &Option<hrafnspan_quic::quinn::Connection>,
-    writer: &mut Writer<WriteHalf<BoxedStream>>,
+    writer: &mut hrafnspan_transport::PriorityWriter,
     f: &EncodedOut,
     fec_group: u8,
     pacer: &mut Option<hrafnspan_quic::Pacer>,
@@ -1772,6 +1938,7 @@ struct Stats {
     audio_packets: AtomicU64,
     audio_bytes: AtomicU64,
     audio_errors: AtomicU64,
+    audio_dropped: AtomicU64,
     clock: SessionClock,
     started: Instant,
 }
@@ -1802,6 +1969,7 @@ impl Stats {
             audio_packets: AtomicU64::new(0),
             audio_bytes: AtomicU64::new(0),
             audio_errors: AtomicU64::new(0),
+            audio_dropped: AtomicU64::new(0),
             clock: SessionClock::new(),
             started: Instant::now(),
         }
@@ -1995,9 +2163,13 @@ fn audio_thread(
             capture_ts_us: started.elapsed().as_micros() as u64,
             data,
         });
-        // blocking_send：这里是普通线程不能 await；通道关闭说明会话结束了。
-        if ctrl.blocking_send(msg).is_err() {
-            break;
+        // Real-time audio cannot wait behind an old queue of packets.
+        match ctrl.try_send(msg) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                stats.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
         seq = seq.wrapping_add(1);
     }
@@ -2012,6 +2184,7 @@ fn audio_thread(
             bytes,
             avg = bytes / packets.max(1),
             errors,
+            dropped = stats.audio_dropped.load(Ordering::Relaxed),
             "音频上行结束"
         );
     }
@@ -2113,7 +2286,7 @@ impl VoicePlayer {
         );
         let counters = std::sync::Arc::new(VoiceCounters::default());
         let thread_counters = counters.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<u8>)>(16);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<u8>)>(4);
         let thread = std::thread::Builder::new()
             .name("voice-play".into())
             .spawn(move || {
@@ -2812,8 +2985,8 @@ struct FramePump {
     /// 未开流水时由编码线程独占采集器；开流水时恒为 None（对象在采集线程里）。
     direct: Option<Box<dyn Capture>>,
     slot: Option<Arc<PumpSlot>>,
-    cmd: Option<std_mpsc::Sender<PumpCmd>>,
-    ret: Option<std_mpsc::Sender<FrameData>>,
+    cmd: Option<std_mpsc::SyncSender<PumpCmd>>,
+    ret: Option<std_mpsc::SyncSender<FrameData>>,
     join: Option<std::thread::JoinHandle<()>>,
     /// 采集器尺寸快照：开流水后对象在线程里，编码线程只能读这个缓存。
     size: (u32, u32),
@@ -2836,6 +3009,11 @@ impl FramePump {
         ));
         let size = cap.size();
         let gpu = cap.outputs_gpu_frames();
+        // DXGI and NVENC share the immediate D3D11 context for GPU frames.
+        // Driver calls can wait for GPU work while holding the context lock;
+        // running duplication concurrently can then deadlock both threads.
+        // Keep this path on the encoder thread; CPU frames retain pipelining.
+        let threaded = threaded && !gpu;
         if !threaded {
             return Self {
                 threaded,
@@ -2851,8 +3029,8 @@ impl FramePump {
             };
         }
         let slot = Arc::new(PumpSlot::new());
-        let (cmd_tx, cmd_rx) = std_mpsc::channel::<PumpCmd>();
-        let (ret_tx, ret_rx) = std_mpsc::channel::<FrameData>();
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<PumpCmd>(4);
+        let (ret_tx, ret_rx) = std_mpsc::sync_channel::<FrameData>(2);
         let pump_slot = Arc::clone(&slot);
         let pump_stats = Arc::clone(&stats);
         let mut cap = cap;
@@ -2974,12 +3152,22 @@ impl FramePump {
         ));
         self.size = cap.size();
         self.gpu = cap.outputs_gpu_frames();
+        if self.threaded && self.gpu {
+            self.stop();
+            self.threaded = false;
+            self.ret = None;
+            info!(
+                event = "pipeline",
+                mode = "off(shared-gpu-context)",
+                "GPU 采集与编码改为同线程执行"
+            );
+        }
         if !self.threaded {
             self.direct = Some(cap);
             return;
         }
         if let Some(tx) = self.cmd.as_ref() {
-            if tx.send(PumpCmd::Set(cap)).is_err() {
+            if tx.try_send(PumpCmd::Set(cap)).is_err() {
                 // 线程已经退了：这一帧起就没有画面，交给上面的失败计数去重建。
                 warn!("采集流水线线程已退出，采集器替换失败");
             }
@@ -3014,7 +3202,7 @@ impl FramePump {
         }
         let (done, released) = std_mpsc::sync_channel(1);
         if !self.cmd.as_ref().is_some_and(|cmd| {
-            cmd.send(PumpCmd::Release {
+            cmd.try_send(PumpCmd::Release {
                 report_access_lost,
                 done,
             })
@@ -3069,13 +3257,13 @@ impl FramePump {
         }
         if let Some(tx) = self.ret.as_ref() {
             // 归还通道满了就直接丢：它只是缓冲复用优化，不值得为它阻塞编码线程。
-            let _ = tx.send(frame);
+            let _ = tx.try_send(frame);
         }
     }
 
     fn stop(&mut self) {
         if let Some(tx) = self.cmd.take() {
-            let _ = tx.send(PumpCmd::Stop);
+            let _ = tx.try_send(PumpCmd::Stop);
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -3116,6 +3304,15 @@ enum FrameActivity {
     Still,
     Small,
     Active,
+}
+
+// Small updates can use less budget, but keep a native-resolution detail floor.
+fn small_update_bitrate(requested: u32, width: u32, height: u32, fps: u8) -> u32 {
+    let detail_floor = (u64::from(width) * u64::from(height) * u64::from(fps) * 6 / 100_000)
+        .min(u64::from(u32::MAX)) as u32;
+    (requested.saturating_mul(3) / 4)
+        .max(detail_floor.max(500))
+        .min(requested)
 }
 
 fn frame_activity(previous: Option<&FrameData>, frame: &FrameData) -> FrameActivity {
@@ -3208,8 +3405,10 @@ fn capture_thread(
     );
     info!(
         event = "pipeline",
-        mode = if threaded {
+        mode = if pump.threaded {
             "on"
+        } else if threaded && pump.gpu {
+            "off(shared-gpu-context)"
         } else if pipeline {
             "off(stall-diagnostic)"
         } else {
@@ -3814,12 +4013,14 @@ fn capture_thread(
         // 码率变化在这里落地：协议只传目标值，真正调用编码器在采集线程里做，
         // 因为 ICodecAPI 有线程亲和性，必须和 encode 在同一线程串行。
         let requested_kbps = target_kbps.load(Ordering::Relaxed);
-        let quiet = activity != FrameActivity::Active
+        // Inter prediction reuses unchanged blocks. Only gently reduce small-update
+        // budgets; active interaction and refresh frames retain the requested budget.
+        let quiet = activity == FrameActivity::Small
             && now.duration_since(last_busy) >= Duration::from_millis(750)
             && !enc.has_content_adaptive_bitrate()
-            && !matches!(codec, CodecId::RawBgra);
+            && codec != CodecId::RawBgra;
         let want_kbps = if quiet {
-            (requested_kbps / 4).max(500).min(requested_kbps)
+            small_update_bitrate(requested_kbps, capture_w, capture_h, applied_fps)
         } else {
             requested_kbps
         };
@@ -6065,6 +6266,23 @@ async fn main() -> Result<()> {
             firewall_hint::audit_async(addr, firewall_hint::proto_for(false));
             Acceptor::Tcp {
                 listener,
+                quic: if args.transport == "auto" && !args.broker_channel {
+                    tls_identity.as_ref().and_then(|identity| {
+                        match hrafnspan_quic::server_endpoint_with(addr, identity, cc) {
+                            Ok(endpoint) => {
+                                firewall_hint::audit_async(addr, firewall_hint::proto_for(true));
+                                info!(%addr, "QUIC and TCP listeners ready (auto)");
+                                Some(endpoint)
+                            }
+                            Err(error) => {
+                                warn!(%error, "QUIC listener unavailable; keeping TCP");
+                                None
+                            }
+                        }
+                    })
+                } else {
+                    None
+                },
                 tls: tls_server_cfg.clone(),
                 require_tls: tls_mode == "on",
             }
@@ -7075,10 +7293,12 @@ async fn main() -> Result<()> {
             "开始推流"
         );
 
+        let _hi_res_timer = HighResTimerGuard::acquire();
         // 发送侧整形：速率给目标码率的 1.5 倍——整形器只该压掉微突发，不能变成码率上限
         // （压到 1.0 倍会把编码器正常的关键帧突发也拖慢，反过来拉低帧率）。
         // 未压缩 BGRA 或没给码率时不整形：那时没有"目标速率"可以依据。
         let pacing_on = parse_switch("--pacing", &args.pacing)?;
+        let mut pacer_kbps = max_kbps;
         let mut pacer: Option<hrafnspan_quic::Pacer> = if quic_conn.is_some()
             && codec != hrafnspan_proto::CodecId::RawBgra
             && max_kbps > 0
@@ -7244,7 +7464,17 @@ async fn main() -> Result<()> {
         if let Ok(mut g) = pipe_push.lock() {
             *g = Some(push_tx.clone());
         }
-        let (reader, mut writer) = conn.split();
+        let (reader, writer) = conn.split();
+        let mut writer = hrafnspan_transport::PriorityWriter::new(writer);
+        let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Message>(2);
+        let audio_writer = writer.clone();
+        let audio_forward = AbortTask(tokio::spawn(async move {
+            while let Some(message) = audio_rx.recv().await {
+                if audio_writer.send(&message).await.is_err() {
+                    break;
+                }
+            }
+        }));
 
         let kf_request = Arc::new(AtomicBool::new(true));
         let peer_keyframe_request = Arc::new(AtomicBool::new(false));
@@ -7338,7 +7568,7 @@ async fn main() -> Result<()> {
                 .send(Message::Notice(Notice::new(
                     NoticeLevel::Info,
                     NoticeCode::Generic,
-                    "未检测到安全桌面服务：锁屏/UAC 画面需先安装被控服务（hrafnspan-setup.exe --service on）",
+                    "未检测到安全桌面服务：管理员窗口与 UAC 支持需以管理员身份运行 hrafnspan-setup.exe --elevation install",
                 )))
                 .await;
         }
@@ -7372,7 +7602,7 @@ async fn main() -> Result<()> {
         // 独立 OS 线程：WASAPI 的 20 ms 节奏与采集/编码线程解耦，
         // 任何一边慢都不该拖另一边（视频掉帧是丢一帧，音频掉包是丢 20 ms）。
         if let Some(src) = audio_source.take() {
-            let ctrl = ctrl_tx.clone();
+            let ctrl = audio_tx.clone();
             let stats_audio = Arc::clone(&stats);
             let kbps = args.audio_kbps;
             let dtx = parse_switch("--audio-dtx", &args.audio_dtx)?;
@@ -7384,7 +7614,7 @@ async fn main() -> Result<()> {
                 hrafnspan_audio::CHANNELS,
             );
             // 参数先于数据：控制端必须拿到 AudioFormat 才能初始化解码器。
-            if ctrl_tx.send(Message::AudioFormat(fmt)).await.is_err() {
+            if audio_tx.send(Message::AudioFormat(fmt)).await.is_err() {
                 warn!("控制面已关闭，跳过音频");
             } else {
                 std::thread::Builder::new()
@@ -7399,7 +7629,9 @@ async fn main() -> Result<()> {
         let mut injector: Option<Box<dyn hrafnspan_input::Injector>> = match input_mode {
             InputMode::Off => None,
             InputMode::DryRun => Some(Box::new(hrafnspan_input::RecordingInjector::new())),
-            InputMode::Real => Some(hrafnspan_input::create().context("创建输入注入器失败")?),
+            InputMode::Real => Some(hrafnspan_elevate::desktop_input::wrap(
+                hrafnspan_input::create().context("创建输入注入器失败")?,
+            )),
         };
         if let Some(inner) = injector.take() {
             injector = Some(Box::new(hrafnspan_input::DynamicDisplayInjector::new(
@@ -7430,6 +7662,7 @@ async fn main() -> Result<()> {
 
         let vdd_ondemand = Arc::new(Mutex::new(vdd_ondemand));
         let reader_task = {
+            let realtime_writer = writer.clone();
             let vdd_ondemand = Arc::clone(&vdd_ondemand);
             let secure_desktop = Arc::clone(&secure_desktop);
             let input_stats = Arc::clone(&stats);
@@ -7458,8 +7691,13 @@ async fn main() -> Result<()> {
                 };
                 // 发送方在 FileFinish 之前给的摘要；不发就是 None，此时只比长度。
                 let mut pending_digest: Option<[u8; 32]> = None;
+                let mut prefetched: Option<Result<Message, hrafnspan_transport::TransportError>> =
+                    None;
                 loop {
-                    let received = reader.recv().await;
+                    let received = match prefetched.take() {
+                        Some(r) => r,
+                        None => reader.recv().await,
+                    };
                     let capture_spec = *active_spec.lock().unwrap_or_else(|e| e.into_inner());
                     match received {
                         Ok(Message::Bye) => {
@@ -8140,75 +8378,106 @@ async fn main() -> Result<()> {
                             file_reply_tx.send(Message::FileResult(r)).await.ok();
                         }
                         Ok(Message::Ping(t)) => {
-                            ctrl_tx.send(Message::Pong(t)).await.ok();
+                            realtime_writer.send(&Message::Pong(t)).await.ok();
                         }
                         // 安全桌面里本地注入无效：先问助手，接住了就只记输入时间。
-                        // 用匹配守卫而不是在 arm 里提前 return：守卫为 false 时才落到
-                        // 下面原有的注入分支，两条路互斥且都只走一次。
-                        Ok(Message::Input(ev)) if forward_to_secure(&secure_desktop, &ev) => {
-                            input_stats
-                                .last_input_us
-                                .store(input_stats.clock.micros(), Ordering::Relaxed);
-                        }
-                        Ok(Message::Input(ev)) => match injector.as_mut() {
-                            Some(inj) => match inj.inject(&ev) {
-                                // debug 级：输入事件每秒可能上百条，info 级会把日志刷爆；
-                                // 但 dry-run 演练时正好需要这条可观测证据。
-                                Ok(()) => {
+                        // 收到 Input 后尽量把已经进缓冲区的连续输入事件一起合并，丢弃旧移动只保语义。
+                        Ok(Message::Input(first_ev)) => {
+                            let mut batch = Vec::with_capacity(8);
+                            hrafnspan_proto::push_coalesced_input(&mut batch, first_ev);
+                            for _ in 0..64 {
+                                match reader.try_recv() {
+                                    Ok(Some(Message::Input(ev))) => {
+                                        hrafnspan_proto::push_coalesced_input(&mut batch, ev);
+                                    }
+                                    Ok(Some(other)) => {
+                                        prefetched = Some(Ok(other));
+                                        break;
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        prefetched = Some(Err(e));
+                                        break;
+                                    }
+                                }
+                            }
+                            for ev in batch {
+                                if forward_to_secure(&secure_desktop, &ev) {
                                     input_stats
                                         .last_input_us
                                         .store(input_stats.clock.micros(), Ordering::Relaxed);
-                                    // 触摸/手写笔只在手势边界记 info：Move 每秒几十条，
-                                    // 全记会把日志刷爆；而「按下/抬起」各一条正好能证明
-                                    // 注入链路是通的（验收脚本就是抓这两行）。
-                                    match &ev {
-                                        hrafnspan_proto::InputEvent::Touch { phase, points }
-                                            if !matches!(
-                                                phase,
-                                                hrafnspan_proto::TouchPhase::Move
-                                            ) =>
-                                        {
-                                            info!(
-                                                event = "touch_injected",
-                                                phase = ?phase,
-                                                points = points.len(),
-                                                "注入触摸"
-                                            )
+                                    continue;
+                                }
+                                match injector.as_mut() {
+                                    Some(inj) => match inj.inject(&ev) {
+                                        // debug 级：输入事件每秒可能上百条，info 级会把日志刷爆；
+                                        // 但 dry-run 演练时正好需要这条可观测证据。
+                                        Ok(()) => {
+                                            input_stats.last_input_us.store(
+                                                input_stats.clock.micros(),
+                                                Ordering::Relaxed,
+                                            );
+                                            // 触摸/手写笔只在手势边界记 info：Move 每秒几十条，
+                                            // 全记会把日志刷爆；而「按下/抬起」各一条正好能证明
+                                            // 注入链路是通的（验收脚本就是抓这两行）。
+                                            match &ev {
+                                                hrafnspan_proto::InputEvent::Touch {
+                                                    phase,
+                                                    points,
+                                                } if !matches!(
+                                                    phase,
+                                                    hrafnspan_proto::TouchPhase::Move
+                                                ) =>
+                                                {
+                                                    info!(
+                                                        event = "touch_injected",
+                                                        phase = ?phase,
+                                                        points = points.len(),
+                                                        "注入触摸"
+                                                    )
+                                                }
+                                                hrafnspan_proto::InputEvent::Pen {
+                                                    phase,
+                                                    pressure,
+                                                    ..
+                                                } if !matches!(
+                                                    phase,
+                                                    hrafnspan_proto::PenPhase::Move
+                                                ) =>
+                                                {
+                                                    info!(
+                                                        event = "pen_injected",
+                                                        phase = ?phase,
+                                                        pressure,
+                                                        "注入手写笔"
+                                                    )
+                                                }
+                                                _ => debug!(event = ?ev, "注入输入事件"),
+                                            }
                                         }
-                                        hrafnspan_proto::InputEvent::Pen {
-                                            phase,
-                                            pressure,
-                                            ..
-                                        } if !matches!(phase, hrafnspan_proto::PenPhase::Move) => {
-                                            info!(
-                                                event = "pen_injected",
-                                                phase = ?phase,
-                                                pressure,
-                                                "注入手写笔"
-                                            )
+                                        // 指针被远程会话/别的程序接管时每个鼠标事件都会被拒；
+                                        // 逐个告警会把日志刷到几百 MB，只报第一次与每 500 次一次。
+                                        Err(e) if e.is_environment_blocked() => {
+                                            let n = INPUT_BLOCKED_LOG
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                + 1;
+                                            if n == 1 || n.is_multiple_of(500) {
+                                                warn!(
+                                                    event = "input_blocked",
+                                                    count = n,
+                                                    error = %e,
+                                                    "注入被环境拒绝（指针由别的会话或程序接管），已跳过；画面不受影响"
+                                                );
+                                            }
                                         }
-                                        _ => debug!(event = ?ev, "注入输入事件"),
+                                        Err(e) => warn!(error = %e, "输入注入失败"),
+                                    },
+                                    None => {
+                                        warn!("收到输入事件但注入未启用（--input off）");
                                     }
                                 }
-                                // 指针被远程会话/别的程序接管时每个鼠标事件都会被拒；
-                                // 逐个告警会把日志刷到几百 MB，只报第一次与每 500 次一次。
-                                Err(e) if e.is_environment_blocked() => {
-                                    let n = INPUT_BLOCKED_LOG.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n == 1 || n.is_multiple_of(500) {
-                                        warn!(
-                                            event = "input_blocked",
-                                            count = n,
-                                            error = %e,
-                                            "注入被环境拒绝（指针由别的会话或程序接管），已跳过；画面不受影响"
-                                        );
-                                    }
-                                }
-                                Err(e) => warn!(error = %e, "输入注入失败"),
-                            },
-                            None => {
-                                warn!("收到输入事件但注入未启用（--input off）");
                             }
-                        },
+                        }
                         Ok(Message::InputText(m))
                             if forward_text_to_secure(&secure_desktop, &m.text) => {}
                         Ok(Message::InputText(m)) => match injector.as_mut() {
@@ -8740,6 +9009,12 @@ async fn main() -> Result<()> {
         let mut startup_keyframe_sent = false;
         loop {
             tokio::select! {
+                biased;
+                _ = kick.notified() => {
+                    info!(event = "kick", "被控端要求断开当前连接");
+                    kicked_by_host = true;
+                    break;
+                }
                 replacement = incoming_rx.recv(), if !single_session => {
                     let Some(replacement) = replacement else { break };
                     // Control clients may race several paths for the same
@@ -8758,13 +9033,37 @@ async fn main() -> Result<()> {
                     next_controller = Some(replacement);
                     break;
                 }
-                _ = kick.notified() => {
-                    info!(event = "kick", "被控端要求断开当前连接");
-                    kicked_by_host = true;
-                    break;
+                maybe = ctrl_rx.recv() => {
+                    let Some(msg) = maybe else { break };
+                    match msg {
+                        Message::Bye => { info!("控制端断开"); break; }
+                        other => {
+                            if let Err(e) = writer.send(&other).await {
+                                // 剪贴板是尽力而为的旁路功能：一张超过协议上限的图片
+                                // （比如整屏截图）不该把正在传的画面一起打断。
+                                if hrafnspan_proto::Message::is_clipboard_like(&other) {
+                                    warn!(
+                                        event = "clipboard_send_skipped",
+                                        error = %e,
+                                        "剪贴板内容发送失败，跳过本次（不影响画面）"
+                                    );
+                                } else {
+                                    send_error = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 maybe = rx.recv() => {
                     let Some(f) = maybe else { break };
+                    let cur_kbps = target_kbps.load(Ordering::Relaxed);
+                    if cur_kbps > 0 && cur_kbps != pacer_kbps {
+                        pacer_kbps = cur_kbps;
+                        if let Some(p) = pacer.as_mut() {
+                            p.set_rate(cur_kbps as u64 * 1000 / 8 * 3 / 2);
+                        }
+                    }
                     let bytes = f.data.len() as u64;
                     // 先记历史再判断丢帧：模拟丢帧等价于「发出去了但没到」，补发应当能救回来。
                     remember_frame(&mut history, &mut history_bytes, &f);
@@ -8880,33 +9179,13 @@ async fn main() -> Result<()> {
                         "按控制端请求补发历史帧（关键帧优先）"
                     );
                 }
-                maybe = ctrl_rx.recv() => {
-                    let Some(msg) = maybe else { break };
-                    match msg {
-                        Message::Bye => { info!("控制端断开"); break; }
-                        other => {
-                            if let Err(e) = writer.send(&other).await {
-                                // 剪贴板是尽力而为的旁路功能：一张超过协议上限的图片
-                                // （比如整屏截图）不该把正在传的画面一起打断。
-                                if hrafnspan_proto::Message::is_clipboard_like(&other) {
-                                    warn!(
-                                        event = "clipboard_send_skipped",
-                                        error = %e,
-                                        "剪贴板内容发送失败，跳过本次（不影响画面）"
-                                    );
-                                } else {
-                                    send_error = Some(e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
         // Stop capture and command processing before restoring the connection baseline.
         // In particular, a frozen/static capture must not keep its restore guard alive forever.
+        drop(audio_forward);
+        drop(audio_tx);
         reader_task.abort();
         let _ = reader_task.await;
         if kicked_by_host || next_controller.is_some() {
@@ -8994,6 +9273,67 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ThreadCheckedCapture {
+        gpu: bool,
+        owner: std::thread::ThreadId,
+    }
+
+    impl Capture for ThreadCheckedCapture {
+        fn size(&self) -> (u32, u32) {
+            (2, 2)
+        }
+
+        fn backend(&self) -> &'static str {
+            "thread-check"
+        }
+
+        fn outputs_gpu_frames(&self) -> bool {
+            self.gpu
+        }
+
+        fn next_frame(&mut self, _: u32) -> Result<Option<FrameData>, CaptureError> {
+            if self.gpu {
+                assert_eq!(std::thread::current().id(), self.owner);
+            }
+            Ok(Some(FrameData::new(2, 2, vec![0; 16])))
+        }
+    }
+
+    fn thread_checked_pump(gpu: bool) -> FramePump {
+        FramePump::new(
+            Box::new(ThreadCheckedCapture {
+                gpu,
+                owner: std::thread::current().id(),
+            }),
+            true,
+            Arc::new(Stats::new()),
+            Arc::new(AtomicU8::new(60)),
+            Arc::new(Mutex::new(secure_stream::SecureDesktop::new(0, false))),
+        )
+    }
+
+    #[test]
+    fn gpu_capture_stays_on_encoder_thread() {
+        let mut pump = thread_checked_pump(true);
+        assert!(!pump.threaded);
+        assert!(pump.join.is_none());
+        assert!(pump.next(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn switching_to_gpu_capture_joins_cpu_pipeline() {
+        let mut pump = thread_checked_pump(false);
+        assert!(pump.threaded);
+        assert!(pump.join.is_some());
+        pump.set_capture(Box::new(ThreadCheckedCapture {
+            gpu: true,
+            owner: std::thread::current().id(),
+        }));
+        assert!(!pump.threaded);
+        assert!(pump.join.is_none());
+        assert!(pump.next(1).unwrap().is_some());
+    }
 
     #[test]
     fn pointer_update_keeps_the_pending_desktop_frame() {
@@ -9766,5 +10106,21 @@ mod release_tests {
             .unwrap();
         }
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod desktop_quality_tests {
+    use super::small_update_bitrate;
+    #[test]
+    fn small_updates_have_a_native_detail_floor() {
+        assert_eq!(small_update_bitrate(8_000, 1920, 1080, 60), 7_464);
+        assert_eq!(small_update_bitrate(20_000, 1920, 1080, 60), 15_000);
+        assert_eq!(small_update_bitrate(8_000, 3840, 2160, 60), 8_000);
+    }
+    #[test]
+    fn never_exceeds_user_or_network_cap() {
+        assert_eq!(small_update_bitrate(2_000, 1920, 1080, 60), 2_000);
+        assert_eq!(small_update_bitrate(0, 1920, 1080, 60), 0);
     }
 }

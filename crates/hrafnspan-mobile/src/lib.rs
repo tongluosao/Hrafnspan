@@ -2761,14 +2761,21 @@ async fn run_session(
                 shared.update_cursor(None);
                 let mut cursor_tick = tokio::time::interval(Duration::from_millis(33));
                 cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut pending_cmds: std::collections::VecDeque<Cmd> =
+                    std::collections::VecDeque::new();
                 let stop = loop {
                     let animating_cursor = client.cursor_animating();
-                    let step = tokio::select! {
-                        ev = client.next_event() => Step::Event(ev),
-                        cmd = cmd_rx.recv() => Step::Cmd(cmd),
-                        _ = abr_tick.tick() => Step::Abr,
-                        _ = path_tick.tick() => Step::Path,
-                        _ = cursor_tick.tick(), if animating_cursor => Step::Cursor,
+                    let step = if let Some(cmd) = pending_cmds.pop_front() {
+                        Step::Cmd(Some(cmd))
+                    } else {
+                        tokio::select! {
+                            biased;
+                            cmd = cmd_rx.recv() => Step::Cmd(cmd),
+                            ev = client.next_event() => Step::Event(ev),
+                            _ = abr_tick.tick() => Step::Abr,
+                            _ = path_tick.tick() => Step::Path,
+                            _ = cursor_tick.tick(), if animating_cursor => Step::Cursor,
+                        }
                     };
                     match step {
                         Step::Cursor => shared.update_cursor(client.cursor_snapshot()),
@@ -3044,7 +3051,17 @@ async fn run_session(
                             end_record(&mut client, &shared, &mut rec_audio);
                         }
                         Step::Cmd(Some(Cmd::Input(ev))) => {
-                            if let Err(e) = client.send_input(ev).await {
+                            let mut batch = vec![ev];
+                            while let Ok(next_cmd) = cmd_rx.try_recv() {
+                                match next_cmd {
+                                    Cmd::Input(next_ev) => batch.push(next_ev),
+                                    other => {
+                                        pending_cmds.push_back(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Err(e) = client.send_inputs(batch).await {
                                 warn!(error = %e, "输入发送失败");
                             }
                         }
@@ -4046,6 +4063,7 @@ fn mobile_client_cfg(
         pin_dir: Some(pins),
         trusted_peer: None,
         transport,
+        prefer_quic: false,
         // 中继/打洞是进程级开关（见 RELAY_SETTING）：手机与电脑常常不在同一网段，直连打不通时必须能经中继配对、再靠打洞把媒体改走直连。默认不开启，由 Java 层按设置传入。
         relay,
         relay_fallback: None,

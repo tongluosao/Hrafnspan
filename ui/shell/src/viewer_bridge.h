@@ -7,6 +7,7 @@
 #include <QSettings>
 #include <QString>
 #include <QHash>
+#include <QJsonObject>
 #include <QList>
 #include <QMutex>
 #include <QPair>
@@ -20,7 +21,6 @@
 
 #include "gpu_frame.h"
 
-class QJsonObject;
 class FrameImageProvider;
 class FrameItem;
 // 缩略图抓帧只在 .cpp 里碰完整类型：QImage 按 const 引用传、QFutureWatcher 只用指针，头文件不必拖进这两个 Qt 头。
@@ -321,8 +321,8 @@ public slots:
     Q_INVOKABLE void sendText(const QString &text);
     // 把 QML 渲染项（VideoSurface）接上：直传路径把槽地址交给它，渲染线程在 updatePaintNode 里上传纹理；QML 组件完成时调一次。
     Q_INVOKABLE void attachVideoItem(QObject *item);
-    // 直传开关（--zero-copy on|off）；关闭时走原来的 QImage 拷贝路径。
-    Q_INVOKABLE void setZeroCopy(bool on);
+    // Internal display capability; unavailable surfaces fall back to QImage.
+    void setZeroCopy(bool on);
     // GPU 零拷贝开关（--gpu-zerocopy on|off）：会一起打开 setZeroCopy，因为 GPU 帧也要靠 QML 渲染项才能呈现。
     void setGpuZeroCopy(bool on);
 
@@ -440,6 +440,7 @@ private:
     void setScanning(bool value);
     // 所有顶层窗口都不可见/最小化时为 true：这时候读帧没有意义（见 pollShm）。
     static bool windowsIdle();
+    void flushPendingInputs();
 
     FrameImageProvider *m_provider = nullptr;
     // 设置落点：默认 %APPDATA%\Hrafnspan\Shell.ini；设了 HRAFNSPAN_SETTINGS 就用它（验证脚本靠它隔离，不动真实用户配置）。
@@ -555,7 +556,7 @@ private:
     // 直传渲染项与映射锁：读像素在渲染线程、解除映射在 GUI 线程，两边都拿这把锁，保证不会在已 unmap 的内存上读。
     FrameItem *m_videoItem = nullptr;
     QMutex m_shmMapMutex;
-    bool m_zeroCopy = false;
+    bool m_zeroCopy = true;
     bool m_shmActive = false;
     // GPU 零拷贝：开关、已生效、同步守门员。
     bool m_gpuZeroCopy = false;
@@ -611,4 +612,6 @@ private:
     QStringList m_history;
     quint64 m_inputSent = 0;
     quint64 m_textSent = 0;
+    QList<QJsonObject> m_pendingInputs;
+    bool m_inputFlushScheduled = false;
 };

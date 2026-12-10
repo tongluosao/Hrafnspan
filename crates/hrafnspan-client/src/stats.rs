@@ -325,6 +325,14 @@ struct Pipeline {
     decode_done_us: u64,
 }
 
+/// Per-frame timing carried through the asynchronous display queue.
+#[derive(Debug)]
+pub struct PresentationToken {
+    net_us: u64,
+    decode_us: u64,
+    before_queue_us: u64,
+}
+
 /// 供上层展示的快照。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatsSnapshot {
@@ -513,6 +521,10 @@ impl ClientStats {
     }
 
     /// 积压告警：延迟开始累积时把它记在日志里，而不是等用户说"卡"。
+    pub fn last_video_backlog_us(&self) -> u64 {
+        self.latency.last_net_us
+    }
+
     fn note_backlog(&mut self, backlog_us: u64) {
         if backlog_us < BACKLOG_WARN_US {
             return;
@@ -541,6 +553,26 @@ impl ClientStats {
             arrival_us,
             decode_done_us,
         });
+    }
+
+    pub fn take_presentation(&mut self) -> Option<PresentationToken> {
+        let pipeline = self.pipeline.take()?;
+        Some(PresentationToken {
+            net_us: self.latency.last_net_us,
+            decode_us: self.latency.last_decode_us,
+            before_queue_us: self.now_us().saturating_sub(pipeline.decode_done_us),
+        })
+    }
+    pub fn finish_presentation(&mut self, token: PresentationToken, elapsed_us: u64) -> u64 {
+        let present_us = token.before_queue_us.saturating_add(elapsed_us);
+        self.latency.present_ipc.push(present_us);
+        self.latency.e2e_ipc.push(
+            token
+                .net_us
+                .saturating_add(token.decode_us)
+                .saturating_add(present_us),
+        );
+        present_us
     }
 
     /// 呈现完成：由上层在真正把帧交给屏幕（或发布到共享内存）之后调用。
@@ -657,6 +689,22 @@ impl Default for ClientStats {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asynchronous_presentation_retains_its_own_frame_timings() {
+        let mut stats = super::ClientStats::new();
+        stats.latency.last_net_us = 100;
+        stats.latency.last_decode_us = 200;
+        stats.on_frame_decoded(0);
+        let mut token = stats.take_presentation().unwrap();
+        token.decode_us = 200;
+        token.before_queue_us = 0;
+        stats.latency.last_net_us = 9000;
+        stats.latency.last_decode_us = 8000;
+        stats.finish_presentation(token, 300);
+        assert_eq!(stats.latency.snapshot().e2e_ipc.last_us, 600);
+        assert_eq!(stats.latency.snapshot().present_ipc.last_us, 300);
+    }
+
     use super::*;
 
     #[test]

@@ -1,4 +1,5 @@
 #include "frame_item.h"
+#include "shared_frame_view.h"
 
 #include <QElapsedTimer>
 #include <QMutexLocker>
@@ -86,10 +87,10 @@ void FrameItem::detachFrame()
     if (m_mapMutex) {
         QMutexLocker mapLock(m_mapMutex);
         QMutexLocker lock(&m_lock);
-        m_pending.valid = false;
+        m_pending = {};
     } else {
         QMutexLocker lock(&m_lock);
-        m_pending.valid = false;
+        m_pending = {};
     }
     update();
 }
@@ -227,6 +228,8 @@ QSGNode *FrameItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
         }
     }
 
+    // Match detachFrame's lock order; never retain a pointer across unmapping.
+    QMutexLocker mapLock(m_mapMutex);
     Pending pending;
     {
         QMutexLocker lock(&m_lock);
@@ -236,12 +239,11 @@ QSGNode *FrameItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
     if (!pending.valid)
         return node;
 
-    // 映射可能在 GUI 线程 closeShm 时解除：整个读取+上传过程拿住这把锁。
-    QMutexLocker mapLock(m_mapMutex);
-
-    // 上传前后各读一次 seq：中途被覆盖会撕裂，宁可丢一帧。
-    const quint64 seqBefore = readSeq(pending.header);
-    const QImage view(pending.pixels, pending.width, pending.height, pending.stride,
+    const auto latest = hrafnspan::latestSharedFrame(pending.header, pending.width, pending.height);
+    if (!latest) { m_dropped.fetch_add(1); return node; }
+    // Skip the GUI's obsolete slot and upload the latest completed picture.
+    const quint64 seqBefore = latest->sequence;
+    const QImage view(latest->pixels, pending.width, pending.height, pending.stride,
                       QImage::Format_ARGB32);
     QElapsedTimer timer;
     timer.start();

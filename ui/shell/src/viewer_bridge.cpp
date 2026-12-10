@@ -1,3 +1,4 @@
+#include <utility>
 #include "viewer_bridge.h"
 #include "frame_item.h"
 #include "relay_room.h"
@@ -582,10 +583,11 @@ ViewerBridge::ViewerBridge(FrameImageProvider *provider, QString viewerPath, QOb
             scanDevices();
     });
 
-    // 共享内存帧通道：控制端建好映射后把名字塞进状态行，这里按 8 ms 轮询序号；轮询比帧率快得多，代价只是读 8 字节。
+    // 帧就绪通知立即读取；精确定时器每 16 ms 补查，避免空闲时高频轮询。
     m_shm = std::make_unique<FrameShmReader>();
     m_shmTimer = new QTimer(this);
-    m_shmTimer->setInterval(8);
+    m_shmTimer->setTimerType(Qt::PreciseTimer);
+    m_shmTimer->setInterval(16);
     connect(m_shmTimer, &QTimer::timeout, this, &ViewerBridge::pollShm);
 
     // GPU 零拷贝的同步策略：默认只做 seq 严格递增（零延迟）；HRAFNSPAN_GPU_DOUBLE_GEN=1 再加一道「下一帧已到才放行上一帧」的代际确认，代价 +1 帧延迟。
@@ -598,6 +600,10 @@ ViewerBridge::ViewerBridge(FrameImageProvider *provider, QString viewerPath, QOb
 
     // 帧只能从 stdout 走，日志必须分开，否则二进制流会被日志污染。
     m_proc.setProcessChannelMode(QProcess::SeparateChannels);
+    connect(&m_proc, &QIODevice::bytesWritten, this, [this](qint64) {
+        if (!m_pendingInputs.isEmpty())
+            flushPendingInputs();
+    });
     connect(&m_proc, &QProcess::readyReadStandardOutput, this, &ViewerBridge::onReadyRead);
     connect(&m_proc, &QProcess::readyReadStandardError, this, &ViewerBridge::onStderr);
     connect(&m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
@@ -1327,12 +1333,20 @@ void ViewerBridge::sendCommand(const QByteArray &line)
         fail(tr("控制端未运行，命令已忽略"));
         return;
     }
-    const QByteArray payload = line + '\n';
+    // A command is an ordering barrier: prepend queued input before it.
+    QByteArray payload;
+    for (const QJsonObject &event : std::as_const(m_pendingInputs)) {
+        const QJsonObject input{{QStringLiteral("cmd"), QStringLiteral("input")}, {QStringLiteral("event"), event}};
+        payload.append(QJsonDocument(input).toJson(QJsonDocument::Compact));
+        payload.append('\n');
+    }
+    m_pendingInputs.clear();
+    payload.append(line);
+    payload.append('\n');
     if (m_proc.write(payload) != payload.size()) {
         fail(tr("控制命令未能发送，请重新连接"));
         return;
     }
-    m_proc.waitForBytesWritten(200);
 }
 
 void ViewerBridge::setBitrate(int kbps)
@@ -1393,20 +1407,70 @@ void ViewerBridge::setDefaultCodec(const QString &codec)
     emit settingsChanged();
 }
 
+void ViewerBridge::flushPendingInputs()
+{
+    m_inputFlushScheduled = false;
+    if (!running() || m_pendingInputs.isEmpty()) {
+        m_pendingInputs.clear();
+        return;
+    }
+    // Already-submitted bytes cannot be coalesced. Wait for actual pipe drain,
+    // keeping new moves and wheel events in the mutable queue in the meantime.
+    if (m_proc.bytesToWrite() != 0) return;
+    const QList<QJsonObject> pending = m_pendingInputs;
+    m_pendingInputs.clear();
+    QByteArray batch;
+    batch.reserve(pending.size() * 64);
+    for (const QJsonObject &event : pending) {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("cmd"), QStringLiteral("input"));
+        obj.insert(QStringLiteral("event"), event);
+        batch.append(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        batch.append('\n');
+    }
+    if (m_proc.write(batch) != batch.size()) {
+        fail(tr("控制命令未能发送，请重新连接"));
+    }
+}
+
 void ViewerBridge::sendInput(const QJsonObject &event)
 {
     // 没有会话就没有可注入的目标：静默丢弃，每丢一条都弹提示会让界面无法使用。
     if (!running())
         return;
-    QJsonObject obj;
-    obj.insert(QStringLiteral("cmd"), QStringLiteral("input"));
-    obj.insert(QStringLiteral("event"), event);
-    sendCommand(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    const QString type = event.value(QStringLiteral("type")).toString();
+    if (!m_pendingInputs.isEmpty()) {
+        QJsonObject &last = m_pendingInputs.last();
+        const QString lastType = last.value(QStringLiteral("type")).toString();
+        if (type == QLatin1String("move") && lastType == QLatin1String("move")) {
+            last = event;
+        } else if (type == QLatin1String("wheel") && lastType == QLatin1String("wheel")
+                   && last.value(QStringLiteral("x")).toInt() == event.value(QStringLiteral("x")).toInt()
+                   && last.value(QStringLiteral("y")).toInt() == event.value(QStringLiteral("y")).toInt()) {
+            const int sum = last.value(QStringLiteral("delta")).toInt() + event.value(QStringLiteral("delta")).toInt();
+            if (sum != 0 && sum >= -32768 && sum <= 32767)
+                last.insert(QStringLiteral("delta"), sum);
+            else
+                m_pendingInputs.append(event);
+        } else {
+            m_pendingInputs.append(event);
+        }
+    } else {
+        m_pendingInputs.append(event);
+    }
+
+    if (m_proc.bytesToWrite() == 0) {
+        flushPendingInputs();
+    } else if (!m_inputFlushScheduled) {
+        m_inputFlushScheduled = true;
+        QTimer::singleShot(0, this, &ViewerBridge::flushPendingInputs);
+    }
+
     ++m_inputSent;
     // 采样日志：一次拖动就有上千条 Move，全打会把有用的错误挤出日志文件。
     if (m_inputSent == 1 || m_inputSent % 50 == 0) {
         const QString line = QStringLiteral("input sent: %1 type=%2");
-        qInfo("%s", qPrintable(line.arg(m_inputSent).arg(event.value(QStringLiteral("type")).toString())));
+        qInfo("%s", qPrintable(line.arg(m_inputSent).arg(type)));
     }
 }
 
@@ -1695,6 +1759,8 @@ void ViewerBridge::stop()
     // Cancel before draining stdout: a queued connected status must not reopen
     // the session while the process is shutting down.
     m_sessionSuspended = true;
+    m_pendingInputs.clear();
+    m_inputFlushScheduled = false;
     if (m_playMode) {
         m_playMode = false;
         m_playPositionMs = 0;
@@ -1757,6 +1823,10 @@ void ViewerBridge::handleStatus(const QByteArray &json)
     const QJsonObject obj = QJsonDocument::fromJson(json).object();
     if (m_sessionSuspended)
         return;
+    if (obj.value(QStringLiteral("frameReady")).toBool()) {
+        pollShm();
+        return;
+    }
     if (obj.contains(QStringLiteral("windowsSessions"))) {
         const QJsonObject prompt = obj.value(QStringLiteral("windowsSessions")).toObject();
         const QJsonArray rows = prompt.value(QStringLiteral("sessions")).toArray();
@@ -2089,7 +2159,7 @@ void ViewerBridge::handleStatus(const QByteArray &json)
             const double shmP50 = lat.value(QStringLiteral("sharemem")).toObject()
                                       .value(QStringLiteral("p50")).toDouble();
             // 这段第一个是 net（网络传输）而不是 RTT：别和详情行的「链路」混成同一个词，否则用户以为两个数字该相等。
-            detail = QStringLiteral("端到端 %1 / p95 %2（网络 %3 · 解码 %4 · 共享内存 %5 · 呈现 %6）")
+            detail = QStringLiteral("画面统计 %1 / p95 %2（网络 %3 · 解码 %4 · 共享内存 %5 · 呈现 %6；不含输入响应与显示器刷新）")
                          .arg(toMs(p50), toMs(p95), toMs(netP50), toMs(decP50), toMs(shmP50),
                               toMs(presP50));
             if (!m_e2eLogged) {
@@ -2610,6 +2680,8 @@ void ViewerBridge::onStderr()
 void ViewerBridge::onFinished(int exitCode, QProcess::ExitStatus status)
 {
     Q_UNUSED(status);
+    m_pendingInputs.clear();
+    m_inputFlushScheduled = false;
     onReadyRead();
     onStderr();
     // 正常路径下 viewer 会先发 disconnected 再退出，这里只补齐偶尔漏掉的收尾。

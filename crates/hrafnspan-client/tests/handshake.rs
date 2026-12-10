@@ -248,6 +248,7 @@ async fn handshake_stream_and_stats() {
         voice: false,
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         pin_dir: None,
         trusted_peer: None,
         relay: None,
@@ -336,6 +337,7 @@ async fn notice_is_delivered_as_event() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -391,6 +393,7 @@ async fn rejects_wrong_protocol_version() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let err = match Client::connect(&cfg).await {
@@ -423,6 +426,7 @@ async fn rejects_first_message_not_ack() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let err = match Client::connect(&cfg).await {
@@ -481,6 +485,7 @@ async fn clipboard_event_is_delivered() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -586,6 +591,7 @@ async fn file_transfer_streams_chunks_and_result() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -707,6 +713,7 @@ async fn frame_gap_triggers_keyframe_request() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -748,6 +755,7 @@ async fn compressed_gap_retries_idr_and_never_decodes_deltas_across_gap() {
         connect: listener.local_addr().unwrap().to_string(),
         codec: CodecId::H264AnnexB,
         transport: Transport::Tcp,
+        prefer_quic: false,
         tls: TlsMode::Off,
         ..ClientConfig::default()
     };
@@ -938,6 +946,7 @@ async fn frame_gap_requests_retransmit_then_keyframe() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -1072,6 +1081,7 @@ async fn agent_can_push_file_to_client() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         recv_dir: Some(dir.clone()),
         ..ClientConfig::default()
     };
@@ -1150,6 +1160,7 @@ async fn upload_keeps_frames_flowing() {
         let mut enc = hrafnspan_codec::create_encoder(CodecId::RawBgra, cfg).expect("建编码器");
         let mut frame_id = 0u32;
         let mut declared = (0u32, 0u64);
+        let mut verified = false;
         loop {
             match conn.recv().await.expect("收消息失败") {
                 Message::FileStart(s) => {
@@ -1191,7 +1202,11 @@ async fn upload_keeps_frames_flowing() {
                         .expect("发帧失败");
                     frame_id += 1;
                 }
+                Message::FileVerify(_) => {
+                    verified = true;
+                }
                 Message::FileFinish(_) => {
+                    assert!(verified, "digest must survive cancellation before finish");
                     let got = received_in_agent.lock().unwrap().clone();
                     assert_eq!(got.len() as u64, declared.1, "字节数应与声明一致");
                     conn.send(&Message::FileResult(FileResult {
@@ -1216,6 +1231,7 @@ async fn upload_keeps_frames_flowing() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -1231,7 +1247,13 @@ async fn upload_keeps_frames_flowing() {
     let mut frames_during_upload = 0u32;
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match client.next_event().await.expect("事件失败") {
+            // Simulate repeated UI wakeups while both receive and upload are active.
+            let Ok(event) =
+                tokio::time::timeout(Duration::from_millis(10), client.next_event()).await
+            else {
+                continue;
+            };
+            match event.expect("事件失败") {
                 ClientEvent::Frame(_) => frames_during_upload += 1,
                 ClientEvent::FileResult(r) => {
                     assert_eq!(r.transfer_id, transfer_id);
@@ -1321,6 +1343,7 @@ async fn clipboard_files_and_written_paths_flow() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
@@ -1414,6 +1437,7 @@ async fn connect_asks_for_a_keyframe_immediately() {
         voice: false,
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         pin_dir: None,
         trusted_peer: None,
         relay: None,
@@ -1512,8 +1536,20 @@ async fn transport_error_relinks_without_closing() {
                 // 第一条路"断了"：没有 Bye，直接丢连接，控制端只能靠读错误发现。
                 drop(conn);
             } else {
-                // 留住第二条路，别让测试还没读到帧就收尾。
-                let _ = tokio::time::timeout(Duration::from_secs(5), conn.recv()).await;
+                // A sender obtained before failover must follow the new socket.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Message::Input(event) = conn.recv().await.unwrap() {
+                            assert_eq!(
+                                event,
+                                hrafnspan_proto::InputEvent::MouseMove { x: 7, y: 9 }
+                            );
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("input sender stayed on the old transport");
             }
         }
     });
@@ -1522,9 +1558,11 @@ async fn transport_error_relinks_without_closing() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");
+    let input_sender = client.input_sender();
 
     let mut frames = 0u32;
     let mut closed = false;
@@ -1551,6 +1589,10 @@ async fn transport_error_relinks_without_closing() {
         hrafnspan_client::SessionStage::Streaming,
         "换腿成功后应回到 Streaming"
     );
+    input_sender
+        .send(vec![hrafnspan_proto::InputEvent::MouseMove { x: 7, y: 9 }])
+        .await
+        .expect("send input after failover");
     drop(client);
     agent.await.expect("假被控端失败");
 }
@@ -1590,6 +1632,7 @@ async fn failover_says_bye_before_dialing_the_new_leg() {
         connect: addr.to_string(),
         tls: TlsMode::Off,
         transport: Transport::Tcp,
+        prefer_quic: false,
         ..ClientConfig::default()
     };
     let mut client = Client::connect(&cfg).await.expect("连接失败");

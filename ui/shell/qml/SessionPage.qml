@@ -193,7 +193,7 @@ Item {
         }
 
         // 共享内存直传：VideoSurface 在渲染线程把槽内像素直接上传为纹理，不再每帧拷 QImage（4K 33 MB/帧）。
-        // 管道帧、回放或 --zero-copy off 时退回 Image 路径。
+        // 管道帧或回放时退回 Image 路径。
         VideoSurface {
             id: videoSurface
             anchors.fill: parent

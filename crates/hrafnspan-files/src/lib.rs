@@ -914,7 +914,12 @@ impl FileSender {
 
     /// 取下块数据，None 表示已到文件末尾；块大小固定为 MAX_FILE_CHUNK（最后一块可能更短）。
     pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, FileError> {
-        let mut buf = vec![0u8; MAX_FILE_CHUNK];
+        self.next_chunk_sized(MAX_FILE_CHUNK)
+    }
+
+    /// Read a bounded chunk so live sessions can pace at sub-frame granularity.
+    pub fn next_chunk_sized(&mut self, limit: usize) -> Result<Option<Vec<u8>>, FileError> {
+        let mut buf = vec![0u8; limit.clamp(1, MAX_FILE_CHUNK)];
         let mut filled = 0usize;
         while filled < buf.len() {
             match self.file.read(&mut buf[filled..]) {

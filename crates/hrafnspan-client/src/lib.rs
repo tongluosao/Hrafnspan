@@ -39,12 +39,14 @@ pub use fec::{FecController, FecPolicy};
 pub fn client_identity_public_key(identity_path: &Path) -> Result<[u8; 32], ClientError> {
     Ok(auth::load_or_create_identity(identity_path)?.public_key())
 }
-pub use stats::{ClientStats, LatencySnapshot, PresentSink, Spread, StatsSnapshot};
+pub use stats::{
+    ClientStats, LatencySnapshot, PresentSink, PresentationToken, Spread, StatsSnapshot,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::ReadHalf;
 
 use hrafnspan_auth::ClientIdentity;
 use hrafnspan_codec::{
@@ -52,20 +54,20 @@ use hrafnspan_codec::{
 };
 use hrafnspan_files::{FileError, FileSender};
 use hrafnspan_proto::{
-    AudioFormat, AudioFrame, ClipboardFiles, ClipboardImage, ClipboardUpdate, CodecId,
-    DisplayModeResult, DisplayModes, FileAccept, FileCancel, FileChunk, FileFinish, FileResult,
-    FileStart, FileStartTree, FileVerify, FileWritten, Hello, HelloAck, InputEvent, InputText,
-    Message, Notice, PullPlan, PullRequest, Reassembler, RetransmitRequest, SetBitrate,
-    SetDisplayMode, SetFec, SetFps, SetOutput, SetOutputMode, StartStream, StatsReport, CAP_AUDIO,
-    CAP_BITRATE_CONTROL, CAP_CLIPBOARD, CAP_CLIPBOARD_FILES, CAP_CLIPBOARD_IMAGE, CAP_CODEC_HEVC,
-    CAP_CRASH_REPORT, CAP_CURSOR_ANIM, CAP_DISPLAY_MODE, CAP_DISPLAY_MODES, CAP_ENCODER_STATS,
-    CAP_FEC_CONTROL, CAP_FILE_TRANSFER, CAP_FILE_TREE, CAP_FILE_WRITTEN, CAP_FPS_CONTROL,
-    CAP_INPUT_TEXT, CAP_KEYFRAME_REQUEST, CAP_KICK, CAP_NO_AUTH, CAP_OUTPUT_LIST,
+    coalesce_input_events, AudioFormat, AudioFrame, ClipboardFiles, ClipboardImage,
+    ClipboardUpdate, CodecId, DisplayModeResult, DisplayModes, FileAccept, FileCancel, FileChunk,
+    FileFinish, FileResult, FileStart, FileStartTree, FileVerify, FileWritten, Hello, HelloAck,
+    InputEvent, InputText, Message, Notice, PullPlan, PullRequest, Reassembler, RetransmitRequest,
+    SetBitrate, SetDisplayMode, SetFec, SetFps, SetOutput, SetOutputMode, StartStream, StatsReport,
+    CAP_AUDIO, CAP_BITRATE_CONTROL, CAP_CLIPBOARD, CAP_CLIPBOARD_FILES, CAP_CLIPBOARD_IMAGE,
+    CAP_CODEC_HEVC, CAP_CRASH_REPORT, CAP_CURSOR_ANIM, CAP_DISPLAY_MODE, CAP_DISPLAY_MODES,
+    CAP_ENCODER_STATS, CAP_FEC_CONTROL, CAP_FILE_TRANSFER, CAP_FILE_TREE, CAP_FILE_WRITTEN,
+    CAP_FPS_CONTROL, CAP_INPUT_TEXT, CAP_KEYFRAME_REQUEST, CAP_KICK, CAP_NO_AUTH, CAP_OUTPUT_LIST,
     CAP_OUTPUT_SELECT, CAP_PEN, CAP_PULL, CAP_RETRANSMIT, CAP_TOUCH, CAP_VOICE, MAX_RETRANSMIT_IDS,
     PROTOCOL_VERSION,
 };
 use hrafnspan_tls::{fingerprint_short, TlsError};
-use hrafnspan_transport::{BoxedStream, Connection, Reader, TransportError, Writer};
+use hrafnspan_transport::{BoxedStream, Connection, PriorityWriter, Reader, TransportError};
 use tracing::warn;
 
 /// 客户端错误。
@@ -587,6 +589,8 @@ pub struct ClientConfig {
     pub trusted_peer: Option<TrustedPeer>,
     /// 数据面传输方式。QUIC 下 tls 字段被忽略（QUIC 永远加密）。
     pub transport: Transport,
+    /// Prefer QUIC for direct encrypted connections, with bounded TCP fallback.
+    pub prefer_quic: bool,
     /// 通过中继连接。设置后 `connect` 只用于日志与指纹文件名，不再用于拨号。
     /// 中继只承载 TCP + TLS，因此与 `transport = Quic` 互斥。
     pub relay: Option<RelayEndpoint>,
@@ -646,6 +650,7 @@ impl Default for ClientConfig {
             pin_dir: None,
             trusted_peer: None,
             transport: Transport::Tcp,
+            prefer_quic: false,
             relay: None,
             relay_fallback: None,
             punch: None,
@@ -901,11 +906,19 @@ impl std::fmt::Debug for SessionStateHook {
 ///
 /// 控制面只有一条通道：send_file 期间若一直占着 self 不放，视频帧只能堆在 socket 里，画面会整段停住。
 /// 把发送进度存进这个结构后，next_event 每轮发一小批块，帧照常收。
+struct PendingUpload(tokio::task::JoinHandle<Result<(), TransportError>>);
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Upload {
     transfer_id: u32,
     sender: hrafnspan_files::FileSender,
     /// 已经发完全部块、也发过 FileVerify/FileFinish，只等结果。
     waiting_result: bool,
+    pending: Option<PendingUpload>,
 }
 
 /// 上传进度快照：文件名、已发出字节、总字节（外壳要按名字显示「正在发送 xxx」）。
@@ -944,9 +957,8 @@ const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// 那时测到的才是"现在这条路怎么样"。
 const PING_WARMUP: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// 每轮 next_event 最多发多少块（64 KiB/块 → 512 KiB）。
-/// 一轮太大就等于在会话里做了一次长写，帧的抖动会变差；太小则控制面来回切换太频繁。
-const MAX_UPLOAD_BATCH: u32 = 8;
+// 每轮只允许一个 64 KiB 文件块在途。
+// 每次只推进一个块，避免长写阻塞收帧。
 
 /// 上传期间多久醒一次去推进发送。5 ms 远小于一帧间隔，块不会因此变慢，
 /// 但足以保证「画面静止时文件也照常往前走」。
@@ -1081,14 +1093,68 @@ struct OpenedChannel {
     route: &'static str,
 }
 
+// The reliable stream is drained independently of synchronous decoder work.
+// Bound memory and preserve every encoded reference frame and control message.
+struct ReceivePump {
+    rx: tokio::sync::mpsc::Receiver<Result<Message, ClientError>>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl ReceivePump {
+    fn new(mut reader: Reader<ReadHalf<BoxedStream>>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let task = tokio::spawn(async move {
+            loop {
+                let received = reader.recv().await.map_err(ClientError::from);
+                let failed = received.is_err();
+                if tx.send(received).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self { rx, task }
+    }
+    async fn recv(&mut self) -> Result<Message, ClientError> {
+        self.rx.recv().await.unwrap_or(Err(ClientError::Closed))
+    }
+}
+impl Drop for ReceivePump {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// 已握手、已请求推流的控制端会话。
+#[derive(Clone)]
+pub struct InputSender {
+    writer: Arc<std::sync::Mutex<PriorityWriter>>,
+    activity: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+impl InputSender {
+    pub async fn send(&self, events: Vec<InputEvent>) -> Result<(), ClientError> {
+        let events = hrafnspan_proto::coalesce_input_events(events);
+        if events.is_empty() {
+            return Ok(());
+        }
+        *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let messages: Vec<_> = events.into_iter().map(Message::Input).collect();
+        writer.send_batch(&messages).await?;
+        Ok(())
+    }
+}
+
 pub struct Client {
     selected_windows_session: Option<hrafnspan_proto::WindowsSession>,
     broker_identity: Option<ClientIdentity>,
     pending_management: std::collections::VecDeque<ClientEvent>,
     peer_ip: Option<std::net::IpAddr>,
-    reader: Reader<ReadHalf<BoxedStream>>,
-    writer: Writer<WriteHalf<BoxedStream>>,
+    reader: ReceivePump,
+    writer: PriorityWriter,
+    input_writer: Arc<std::sync::Mutex<PriorityWriter>>,
     /// 解码器。会话结束时可以交还插槽（`park_decoder`），所以是 Option。
     decoder: Option<Box<dyn VideoDecoder>>,
     decoder_factory: Option<DecoderFactory>,
@@ -1231,7 +1297,7 @@ pub struct Client {
     /// 媒体实际路径：`direct` / `punch` / `relay`（见 OpenedChannel::route）。
     route: &'static str,
     /// 最近一次输入事件的发送时刻：上传任务据此让路（见 pump_upload）。
-    last_input_at: Option<std::time::Instant>,
+    last_input_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     /// 因为让路而被跳过的上传轮数（统计用，证明确实生效过）。
     upload_yields: u64,
     /// 建立本会话用的配置：换腿时按它重建（hook、身份、中继/打洞参数都要沿用）。
@@ -1290,6 +1356,35 @@ impl Client {
         }
         if cfg.transport == Transport::Quic {
             return Self::open_quic(cfg, report).await;
+        }
+        if cfg.prefer_quic
+            && cfg.relay.is_none()
+            && !cfg.session_broker
+            && !force_relay
+            && cfg.tls == TlsMode::Require
+        {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(750),
+                Self::open_quic(cfg, report),
+            )
+            .await
+            {
+                Ok(Ok(channel)) => {
+                    tracing::info!(
+                        event = "transport_selected",
+                        transport = "quic",
+                        "QUIC direct connection ready"
+                    );
+                    return Ok(channel);
+                }
+                Ok(Err(error)) => {
+                    tracing::info!(event="quic_tcp_fallback", %error, "QUIC unavailable; trying encrypted TCP")
+                }
+                Err(_) => tracing::info!(
+                    event = "quic_tcp_fallback",
+                    "QUIC probe timed out; trying encrypted TCP"
+                ),
+            }
         }
         // 走了中继、又给了打洞配置：先试直连。
         // 成功就用同一个 UDP 套接字直接建 QUIC，媒体不再经过中继；
@@ -2001,19 +2096,22 @@ impl Client {
         );
 
         let (reader, writer) = conn.split();
+        let writer = PriorityWriter::new(writer);
+        let input_writer = Arc::new(std::sync::Mutex::new(writer.clone()));
         Ok(Self {
             selected_windows_session,
             broker_identity: cfg.session_broker.then_some(identity),
             pending_management: std::collections::VecDeque::new(),
-            reader,
+            reader: ReceivePump::new(reader),
             writer,
+            input_writer,
             decoder: Some(decoder),
             decoder_factory: factory,
             decoder_name,
             decoder_slot,
             decoder_resumed: resumed,
             dec_cfg,
-            codec: cfg.codec,
+            codec, // Retain the negotiated codec for resize, recovery and decoder reuse.
             decoder_backend: cfg.decoder,
             reassembler: Reassembler::new(),
             datagram_seq: 0,
@@ -2085,7 +2183,7 @@ impl Client {
             awaiting_first_idr: matches!(codec, CodecId::H264AnnexB | CodecId::H265AnnexB),
             frames_delivered: 0,
             route,
-            last_input_at: None,
+            last_input_at: Arc::new(std::sync::Mutex::new(None)),
             upload_yields: 0,
             cfg: cfg.clone(),
             last_arrival: Some(std::time::Instant::now()),
@@ -2257,6 +2355,15 @@ impl Client {
     }
 
     fn can_relink(&self) -> bool {
+        if self.upload.is_some()
+            || self
+                .recv
+                .as_ref()
+                .is_some_and(|rx| rx.active_progress().is_some())
+        {
+            return false;
+        }
+
         !self.cfg.punch_only
             && (self.direct_relink_enabled
                 || self.cfg.relay.is_some()
@@ -3011,6 +3118,13 @@ impl Client {
             return Ok(None);
         }
 
+        let arrival_us =
+            self.stats
+                .on_frame_arrival(frame_id, frame.payload.len(), frame.header.capture_ts_us);
+        if self.discard_stale_video(self.stats.last_video_backlog_us()) {
+            return Ok(None);
+        }
+
         // 分辨率变化：被控端改了采集尺寸（显示器改分辨率、插拔屏幕），H.264 的 SPS 也跟着变了，
         // 旧解码器按旧尺寸初始化，继续用只会一路解错，必须重建。
         let (fw, fh) = (
@@ -3081,10 +3195,6 @@ impl Client {
             );
         }
 
-        let arrival_us =
-            self.stats
-                .on_frame_arrival(frame_id, frame.payload.len(), frame.header.capture_ts_us);
-
         // 这一帧已经到了（可能是补发回来的）：从「待补列表」里摘掉，否则它的帧号每 40 ms 被重新请求一次，
         // 补发风暴会把控制面与 datagram 队列一起挤爆。
         if !self.missing_frames.is_empty() {
@@ -3143,6 +3253,27 @@ impl Client {
             },
         );
         Ok(self.deliver_ready())
+    }
+
+    fn discard_stale_video(&mut self, backlog_us: u64) -> bool {
+        // Drain stale compressed data without decoding it. A fresh IDR must
+        // restore the reference chain before any further delta is decoded.
+        if backlog_us <= 150_000
+            || self.codec == CodecId::RawBgra
+            || self.peer_caps & CAP_KEYFRAME_REQUEST == 0
+        {
+            return false;
+        }
+        if !self.awaiting_first_idr {
+            tracing::warn!(
+                event = "video_catch_up",
+                backlog_us,
+                "视频积压过大，跳过旧画面并请求新关键帧"
+            );
+        }
+        self.start_video_recovery();
+        self.stats.on_reorder_drop(1);
+        true
     }
 
     fn start_video_recovery(&mut self) {
@@ -3269,7 +3400,7 @@ impl Client {
         self.stats
             .on_decode_time(t_decode.elapsed().as_micros() as u64);
         match decoded {
-            Ok(frames) => {
+            Ok(mut frames) => {
                 self.stats.on_decoded(frames.len());
                 if !frames.is_empty() {
                     self.frames_delivered = self.frames_delivered.saturating_add(1);
@@ -3284,14 +3415,14 @@ impl Client {
                         self.report_stage(SessionStage::Streaming);
                     }
                 }
-                let mut iter = frames.into_iter();
-                let first = iter.next();
-                if iter.next().is_some() {
-                    tracing::warn!("单次输入解出多帧，仅交付第一帧");
+                let skipped = frames.len().saturating_sub(1);
+                let latest = frames.pop();
+                if skipped > 0 {
+                    tracing::warn!(skipped, "单次输入解出多帧，跳过旧帧仅交付最新帧");
                 }
                 // 解码到此结束：从"到达"到"解码完成"这一段现在可以定价了。
                 self.stats.on_frame_decoded(arrival_us);
-                first.map(|f| {
+                latest.map(|f| {
                     let mut frame = crop_decoded(f, want_w, want_h);
                     // 先按时间推进动画光标，再画：否则画的一直是上一帧的图案。
                     self.advance_cursor_animation();
@@ -3317,15 +3448,47 @@ impl Client {
     ///
     /// 视频是被控端 → 控制端的 datagram，输入是控制端 → 被控端的可靠流，所以视频挤不住输入；
     /// 真正会挤的是同一条上行流上的文件上传。这里记下发送时刻，pump_upload 见到最近有输入就主动让路，并把排队时长打成日志。
+    pub fn input_sender(&self) -> InputSender {
+        InputSender {
+            writer: Arc::clone(&self.input_writer),
+            activity: Arc::clone(&self.last_input_at),
+        }
+    }
+
     pub async fn send_input(&mut self, ev: InputEvent) -> Result<(), ClientError> {
         let started = std::time::Instant::now();
         self.writer.send(&Message::Input(ev)).await?;
         let waited_us = started.elapsed().as_micros() as u64;
-        self.last_input_at = Some(std::time::Instant::now());
+        *self.last_input_at.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now());
         if waited_us > 30_000 {
             tracing::warn!(
                 event = "input_slow",
                 wait_us = waited_us,
+                "输入事件在上行队列里等了超过 30 ms（同时有文件上传？）"
+            );
+        }
+        Ok(())
+    }
+
+    /// Coalesce a batch of queued input events while preserving semantics and
+    /// send them in a single stream write for minimal latency.
+    pub async fn send_inputs(&mut self, events: Vec<InputEvent>) -> Result<(), ClientError> {
+        let coalesced = coalesce_input_events(events);
+        if coalesced.is_empty() {
+            return Ok(());
+        }
+        let msgs: Vec<Message> = coalesced.into_iter().map(Message::Input).collect();
+        let started = std::time::Instant::now();
+        self.writer.send_batch(&msgs).await?;
+        let waited_us = started.elapsed().as_micros() as u64;
+        *self.last_input_at.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now());
+        if waited_us > 30_000 {
+            tracing::warn!(
+                event = "input_slow",
+                wait_us = waited_us,
+                batch = msgs.len(),
                 "输入事件在上行队列里等了超过 30 ms（同时有文件上传？）"
             );
         }
@@ -4159,7 +4322,7 @@ impl Client {
 
     /// 开始一次上传：发 FileStart，等对端 FileAccept，然后把进度存进会话状态。
     ///
-    /// 真正的块发送由 `next_event` 每轮推进一小批（见 `pump_upload`），调用方拿回 transfer_id 后照常收帧即可，画面不会停住。
+    /// `next_event` 调度独立发送任务，每次最多一个块在途（见 `pump_upload`）；调用方照常收帧并处理进度。
     /// 结果通过 `ClientEvent::FileResult` 回来。
     pub async fn begin_upload(&mut self, path: &Path, dir: &str) -> Result<u32, ClientError> {
         self.begin_upload_inner(path, dir, false).await
@@ -4250,6 +4413,7 @@ impl Client {
             transfer_id,
             sender,
             waiting_result: false,
+            pending: None,
         });
         Ok(transfer_id)
     }
@@ -4298,16 +4462,6 @@ impl Client {
         next.checked_duration_since(now).filter(|d| !d.is_zero())
     }
 
-    /// 真的睡到自己的令牌槽。
-    async fn throttle_upload(&mut self, len: u64) {
-        let Some(kbps) = self.upload_rate_kbps else {
-            return;
-        };
-        if let Some(wait) = Self::pace_slot(&mut self.rate_next_slot, len, kbps as f64 * 125.0) {
-            tokio::time::sleep(wait).await;
-        }
-    }
-
     /// 是否还有文件在发送（外壳据此显示进度、上层据此决定要不要再发起一个）。
     pub fn upload_active(&self) -> bool {
         self.upload.is_some()
@@ -4333,76 +4487,102 @@ impl Client {
         self.recv.as_ref().and_then(|rx| rx.active_progress())
     }
 
-    /// 推进上传：每轮最多发 MAX_UPLOAD_BATCH 块，块发完就补 FileVerify 与 FileFinish。
+    /// 推进有界异步上传，保留跨输入唤醒的发送状态。
     ///
-    /// 只发一小批是刻意的：一次发完整个文件等于在会话里做一次长写，中间到达的帧全挤在 socket 里，画面会整段卡住。
+    /// 最多保留一个在途块；限速只调整下一块的可发送时间，不在接收循环里等待写出或睡眠。
     async fn pump_upload(&mut self) -> Result<(), ClientError> {
-        // 输入优先：上行只有一条可靠流，输入与文件块共享它。最近 20 ms 内有输入就让这一轮上传空转——
-        // 上传慢一点用户几乎无感，鼠标拖影却一眼能看出来；持续拖动时上传会被压得很低，松手后立刻恢复。
-        if let Some(at) = self.last_input_at {
-            if at.elapsed() < std::time::Duration::from_millis(20) {
-                self.upload_yields += 1;
+        let Some(up) = self.upload.as_mut() else {
+            return Ok(());
+        };
+        if let Some(pending) = &mut up.pending {
+            if !pending.0.is_finished() {
                 return Ok(());
             }
+            let result = (&mut pending.0)
+                .await
+                .map_err(|e| ClientError::File(e.to_string()))?;
+            up.pending = None;
+            result?;
         }
-        if self.upload.as_ref().is_none() {
+        if up.waiting_result {
             return Ok(());
         }
-        if self.upload.as_ref().is_some_and(|u| u.waiting_result) {
-            return Ok(());
-        }
-        for _ in 0..MAX_UPLOAD_BATCH {
-            let Some(up) = self.upload.as_mut() else {
-                return Ok(());
-            };
-            let transfer_id = up.transfer_id;
-            let Some(chunk) = up.sender.next_chunk()? else {
-                let digest = up.sender.digest();
-                up.waiting_result = true;
-                // 先发摘要再发 FileFinish：接收方要能在落盘改名之前做校验，
-                // 顺序反了就只能"先改名再校验"，失败了还得把已经可见的文件删掉。
-                self.writer
-                    .send(&Message::FileVerify(FileVerify {
-                        transfer_id,
-                        sha256: digest,
-                    }))
-                    .await?;
-                self.writer
-                    .send(&Message::FileFinish(FileFinish { transfer_id }))
-                    .await?;
-                tracing::debug!(
-                    event = "file_send_chunks_done",
-                    transfer_id,
-                    "块已发完，等待落盘结果"
-                );
-                return Ok(());
-            };
-            let len = chunk.len() as u64;
-            self.writer
-                .send(&Message::FileChunk(FileChunk {
-                    transfer_id,
-                    data: chunk,
-                }))
-                .await?;
-            // 发完再按令牌槽睡到下一块的时刻：第一块立刻发，之后严格按平均速率。
-            self.throttle_upload(len).await;
-        }
-        // 诊断：到点了就自己把连接拉掉（一次），让上层走重连 + 续传那条路径。
         if let Some(limit) = self.upload_drop_after {
-            let sent = self.upload.as_ref().map(|u| u.sender.sent()).unwrap_or(0);
+            let sent = up.sender.sent();
             if sent >= limit {
                 self.upload_drop_after = None;
-                tracing::warn!(
-                    event = "upload_drop_injected",
-                    sent,
-                    limit,
-                    "诊断：按 --simulate-upload-drop 主动断开上传"
-                );
                 return Err(ClientError::Injected(format!(
-                    "诊断注入：已发送 {sent} 字节后断开"
+                    "diagnostic upload drop after {sent} bytes"
                 )));
             }
         }
+        let input_age = self
+            .last_input_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|at| at.elapsed());
+        if input_age.is_some_and(|age| age < std::time::Duration::from_millis(20)) {
+            self.upload_yields += 1;
+            return Ok(());
+        }
+        // Limit rates by eligibility time, never sleep inside the receive loop.
+        if self
+            .rate_next_slot
+            .is_some_and(|at| at > std::time::Instant::now())
+        {
+            return Ok(());
+        }
+        let transfer_id = up.transfer_id;
+        let writer = self.writer.clone();
+        // Keep rate-limited bursts near 4 ms, not a whole 64 KiB/50 ms at
+        // 10 Mbps. Kernel-buffered bytes cannot be preempted by later input.
+        let rate_budget = self
+            .upload_rate_kbps
+            .map_or(64 * 1024, |kbps| (kbps as usize / 2).clamp(1024, 64 * 1024));
+        let interactive_budget =
+            if input_age.is_some_and(|age| age < std::time::Duration::from_millis(250)) {
+                8 * 1024
+            } else {
+                64 * 1024
+            };
+        let chunk_budget = writer
+            .packet_budget()
+            .min(rate_budget)
+            .min(interactive_budget);
+        let job = if let Some(chunk) = up.sender.next_chunk_sized(chunk_budget)? {
+            if let Some(kbps) = self.upload_rate_kbps {
+                Self::pace_slot(
+                    &mut self.rate_next_slot,
+                    chunk.len() as u64,
+                    f64::from(kbps) * 125.0,
+                );
+            }
+            tokio::spawn(async move {
+                writer
+                    .send(&Message::FileChunk(FileChunk {
+                        transfer_id,
+                        data: chunk,
+                    }))
+                    .await
+            })
+        } else {
+            let sha256 = up.sender.digest();
+            up.waiting_result = true;
+            // This job owns BOTH final messages: input wakeups cannot cancel
+            // the gap between digest and finish and strand the upload.
+            tokio::spawn(async move {
+                writer
+                    .send(&Message::FileVerify(FileVerify {
+                        transfer_id,
+                        sha256,
+                    }))
+                    .await?;
+                writer
+                    .send(&Message::FileFinish(FileFinish { transfer_id }))
+                    .await
+            })
+        };
+        up.pending = Some(PendingUpload(job));
         Ok(())
     }
 
@@ -4491,6 +4671,13 @@ impl Client {
     /// 呈现完一帧后回填计时（窗口 BitBlt 或共享内存发布都算）。
     ///
     /// 返回（解码完成 → 呈现, 到达 → 呈现）微秒；不调用它的话端到端总时长会缺最后一段，「呈现慢」就看不出来。
+    pub fn take_presentation(&mut self) -> Option<PresentationToken> {
+        self.stats.take_presentation()
+    }
+    pub fn finish_presentation(&mut self, token: PresentationToken, elapsed_us: u64) -> u64 {
+        self.stats.finish_presentation(token, elapsed_us)
+    }
+
     pub fn on_frame_presented(&mut self, sink: PresentSink) -> Option<(u64, u64)> {
         self.stats.on_frame_presented(sink)
     }
@@ -4896,6 +5083,7 @@ impl Client {
     fn adopt_transport(&mut self, mut fresh: Client) {
         self.reader = fresh.reader;
         self.writer = fresh.writer;
+        *self.input_writer.lock().unwrap_or_else(|e| e.into_inner()) = self.writer.clone();
         self.decoder = fresh.decoder.take();
         self.decoder_name = fresh.decoder_name;
         self.decoder_resumed = fresh.decoder_resumed;
@@ -4991,6 +5179,81 @@ impl Client {
 #[cfg(test)]
 mod race_policy_tests {
     use super::*;
+
+    fn auto_transport_identity() -> hrafnspan_tls::TlsIdentity {
+        let dir = std::env::temp_dir().join(format!(
+            "hrafnspan-auto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        hrafnspan_tls::TlsIdentity::load_or_create(&dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn auto_prefers_quic_and_exchanges_control_messages() {
+        let identity = auto_transport_identity();
+        let endpoint = hrafnspan_quic::server_endpoint_with(
+            "127.0.0.1:0".parse().unwrap(),
+            &identity,
+            Congestion::Bbr,
+        )
+        .unwrap();
+        let cfg = ClientConfig {
+            connect: endpoint.local_addr().unwrap().to_string(),
+            prefer_quic: true,
+            tls: TlsMode::Require,
+            ..ClientConfig::default()
+        };
+        let server = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let mut ctrl = hrafnspan_quic::accept_control(&conn).await.unwrap();
+            assert_eq!(ctrl.recv().await.unwrap(), Message::Ping(11));
+            ctrl.send(&Message::Pong(11)).await.unwrap();
+            // Retain the endpoint until the client has received the reply.
+            let _ = ctrl.recv().await;
+        });
+        let mut channel = Client::open_channel(&cfg, &|_| {}, false).await.unwrap();
+        assert!(channel.quic.is_some());
+        channel.conn.send(&Message::Ping(11)).await.unwrap();
+        assert_eq!(channel.conn.recv().await.unwrap(), Message::Pong(11));
+        drop(channel);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_falls_back_to_encrypted_tcp_when_udp_is_unavailable() {
+        let identity = auto_transport_identity();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ClientConfig {
+            connect: listener.local_addr().unwrap().to_string(),
+            prefer_quic: true,
+            tls: TlsMode::Require,
+            ..ClientConfig::default()
+        };
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = hrafnspan_tls::accept(tcp, hrafnspan_tls::server_config(&identity).unwrap())
+                .await
+                .unwrap();
+            let mut conn = Connection::from_stream(tls);
+            assert_eq!(conn.recv().await.unwrap(), Message::Ping(12));
+            conn.send(&Message::Pong(12)).await.unwrap();
+        });
+        let mut channel = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            Client::open_channel(&cfg, &|_| {}, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(channel.quic.is_none());
+        channel.conn.send(&Message::Ping(12)).await.unwrap();
+        assert_eq!(channel.conn.recv().await.unwrap(), Message::Pong(12));
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn punch_only_refuses_direct_quic_and_relay_fallback() {
@@ -5144,6 +5407,67 @@ mod decoder_slot_tests {
         ) -> Result<Vec<DecodedFrame>, hrafnspan_codec::CodecError> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn hevc_fallback_is_retained_for_decoder_rebuilds() {
+        let listener = hrafnspan_transport::Listener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let cfg = ClientConfig {
+            connect: listener.local_addr().unwrap().to_string(),
+            codec: CodecId::H265AnnexB,
+            tls: TlsMode::Off,
+            ..ClientConfig::default()
+        };
+        let (done, released) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            assert!(matches!(conn.recv().await.unwrap(), Message::Hello(_)));
+            conn.send(&Message::HelloAck(HelloAck {
+                device_pubkey: vec![],
+                device_id: vec![],
+                protocol_version: hrafnspan_proto::PROTOCOL_VERSION,
+                server_name: "fallback-test".into(),
+                device_name: "no-hevc".into(),
+                session_id: 1,
+                width: 64,
+                height: 64,
+                caps: 0,
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                conn.recv().await.unwrap(),
+                Message::StartStream(hrafnspan_proto::StartStream {
+                    codec: CodecId::H264AnnexB,
+                    ..
+                })
+            ));
+            let _ = released.await;
+        });
+        let mut client = Client::connect_with(
+            &cfg,
+            Some(Arc::new(|_| Ok(Box::new(FakeDecoder("test-h264"))))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client.codec,
+            CodecId::H264AnnexB,
+            "resize and resume must use the negotiated H.264 codec"
+        );
+        client.peer_caps |= CAP_KEYFRAME_REQUEST;
+        client.awaiting_first_idr = false;
+        assert!(!client.discard_stale_video(150_000));
+        assert!(client.discard_stale_video(500_000));
+        assert!(client.awaiting_first_idr);
+        assert!(client.want_keyframe);
+        assert!(client.order.is_empty());
+        client.codec = CodecId::RawBgra;
+        assert!(!client.discard_stale_video(500_000));
+        let _ = done.send(());
+        server.await.unwrap();
     }
 
     fn carried(name: &'static str, width: u32, height: u32) -> CarriedDecoder {
