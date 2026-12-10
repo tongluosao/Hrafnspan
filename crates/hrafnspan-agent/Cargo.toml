@@ -53,5 +53,6 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
 ] }
 [dev-dependencies]
+hrafnspan-relay = { workspace = true, features = ["server"] }
 hrafnspan-client = { workspace = true }
 hrafnspan-mobile = { path = "../hrafnspan-mobile" }

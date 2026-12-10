@@ -55,7 +55,7 @@ hrafnspan-quic = { path = "crates/hrafnspan-quic" }
 hrafnspan-files = { path = "crates/hrafnspan-files" }
 hrafnspan-record = { path = "crates/hrafnspan-record" }
 hrafnspan-audio = { path = "crates/hrafnspan-audio" }
-hrafnspan-relay = { path = "crates/hrafnspan-relay" }
+hrafnspan-relay = { path = "crates/hrafnspan-relay", default-features = false, features = ["client"] }
 hrafnspan-punch = { path = "crates/hrafnspan-punch" }
 hrafnspan-discovery = { path = "crates/hrafnspan-discovery" }
 hrafnspan-service = { path = "crates/hrafnspan-service" }

@@ -4,15 +4,33 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["client", "server"]
+client = ["dep:hrafnspan-punch"]
+server = ["dep:clap", "dep:tracing-subscriber"]
+
+[[bin]]
+name = "hrafnspan-relay"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[test]]
+name = "relay"
+required-features = ["client", "server"]
+
+[[example]]
+name = "punch_probe"
+required-features = ["client"]
+
 [dependencies]
 thiserror = { workspace = true }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 tracing = { workspace = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
-hrafnspan-common = { workspace = true }
-hrafnspan-punch = { workspace = true }
+hrafnspan-punch = { workspace = true, optional = true }
 hmac = "0.12"
 sha2 = "0.10"
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 hrafnspan-punch = { workspace = true }

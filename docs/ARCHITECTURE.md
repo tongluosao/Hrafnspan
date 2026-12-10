@@ -16,7 +16,7 @@
 | `hrafnspan-viewer.exe` | 控制端内核：连接、解码、呈现、输入回传、文件与剪贴板 |
 | `hrafnspan-agent.exe` | 被控端内核：采集、编码、发送、注入输入 |
 | `hrafnspan-service.exe` | 系统服务：登录前以 SYSTEM 身份提供被控，并在安全桌面串流 |
-| `hrafnspan-relay.exe` | 中继：两端都无法直连时转发字节流，不做解码 |
+| 独立 relay 服务 | 在 Hrafnspan-server 的 `relay/` 中构建部署；客户端保留连接协议和打洞逻辑，安装包不再附带中继服务进程 |
 | `hrafnspan-setup.exe` | 服务与驱动注册、升级落地；安装版的安装/卸载由 Inno 安装包负责 |
 
 界面与内核分成子进程，是为了让解码器、采集与编码驱动出问题时只崩掉内核，界面还能提示并重连。

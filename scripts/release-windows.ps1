@@ -102,8 +102,8 @@ $cargo = if ($cargoCmd) { $cargoCmd.Source } else { $null }
 if (-not $cargo -and -not $SkipRust) { throw '找不到 cargo：请安装 Rust 工具链（rustup）并确保 cargo 在 PATH 中' }
 
 if (-not $SkipRust) {
-    Step '构建 Rust release（agent/viewer/relay/service/setup）' {
-        $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-relay', 'hrafnspan-service', 'hrafnspan-setup')
+    Step '构建 Rust release（agent/viewer/service/setup）' {
+        $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-service', 'hrafnspan-setup')
         $args = @('build')
         if (-not $AllowNetwork) { $args += '--offline' }
         $args += '--release'
@@ -116,7 +116,7 @@ if (-not $SkipRust) {
 }
 
 $binDir = Join-Path $CargoTarget 'release'
-foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-relay.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
+foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
     $p = Join-Path $binDir $n
     if (-not (Test-Path -LiteralPath $p)) { throw ('缺少 ' + $p + '（Rust release 没构建？去掉 -SkipRust）') }
 }
@@ -156,7 +156,6 @@ Step '收集 PDB 调试符号（发布符号包）' {
     $symbolExes = @(
         'hrafnspan-agent.exe',
         'hrafnspan-viewer.exe',
-        'hrafnspan-relay.exe',
         'hrafnspan-service.exe',
         'hrafnspan-setup.exe'
     ) | ForEach-Object { Join-Path $binDir $_ }
@@ -215,10 +214,17 @@ function Set-PeSubsystemWindows([string]$path) {
 if ((Test-Path -LiteralPath $stage) -and -not $KeepStage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $stage = (Resolve-Path -LiteralPath $stage).Path
+# -KeepStage may reuse a directory made before relay moved to the server project.
+foreach ($legacyRelay in 'hrafnspan-relay.exe', 'openremote-relay.exe') {
+    $legacyRelayPath = Join-Path $stage $legacyRelay
+    if (Test-Path -LiteralPath $legacyRelayPath -PathType Leaf) {
+        Remove-Item -LiteralPath $legacyRelayPath -Force
+    }
+}
 $stagedExe = Join-Path $stage $ExeName
 
 Step '摆二进制与文档' {
-    foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-relay.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
+    foreach ($n in 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-setup.exe') {
         Copy-Item -LiteralPath (Join-Path $binDir $n) -Destination (Join-Path $stage $n) -Force
     }
     Copy-Item -LiteralPath $shellExe -Destination (Join-Path $stage $ExeName) -Force

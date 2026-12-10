@@ -57,7 +57,7 @@ jobs:
       - name: 构建 Rust release
         shell: pwsh
         run: |
-          $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-relay', 'hrafnspan-service', 'hrafnspan-setup')
+          $pkgs = @('hrafnspan-agent', 'hrafnspan-viewer', 'hrafnspan-service', 'hrafnspan-setup')
           & cargo build --release ($pkgs | ForEach-Object { @('-p', $_) })
           if ($LASTEXITCODE -ne 0) { throw 'cargo build 失败' }
 
@@ -68,7 +68,6 @@ jobs:
           path: |
             target/release/hrafnspan-agent.exe
             target/release/hrafnspan-viewer.exe
-            target/release/hrafnspan-relay.exe
             target/release/hrafnspan-service.exe
             target/release/hrafnspan-setup.exe
           if-no-files-found: error

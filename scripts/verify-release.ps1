@@ -94,7 +94,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $dst 'Hrafnspan.exe'))) {
 
 $files = @(Get-ChildItem -LiteralPath $dst -Recurse -File)
 Check '文件数 >= 1000' ($files.Count -ge 1000) ('files=' + $files.Count)
-foreach ($exe in 'Hrafnspan.exe', 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe', 'hrafnspan-relay.exe') {
+foreach ($exe in 'Hrafnspan.exe', 'hrafnspan-agent.exe', 'hrafnspan-viewer.exe', 'hrafnspan-service.exe') {
     Check ('存在 ' + $exe) (Test-Path -LiteralPath (Join-Path $dst $exe)) ''
 }
 foreach ($d in 'qml', 'rinui', 'platforms', 'styles') {

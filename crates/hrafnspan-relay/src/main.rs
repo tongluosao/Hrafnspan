@@ -3,7 +3,6 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use hrafnspan_common::{init_logging, install_panic_hook};
 use hrafnspan_relay::{Relay, RelayLimits};
 
 #[derive(Parser, Debug)]
@@ -41,8 +40,14 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_logging();
-    install_panic_hook("Hrafnspan");
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("HRAFNSPAN_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let args = Args::parse();
     if args.stun_port != 0 {
         let bind = format!("0.0.0.0:{}", args.stun_port);

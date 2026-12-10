@@ -1,4 +1,4 @@
-﻿# 打包：控制端、被控端、中继、服务、安装器与 Qt 外壳收成解压即用的目录 + zip + 摘要。
+﻿# 打包：控制端、被控端、服务、安装器与 Qt 外壳收成解压即用的目录 + zip + 摘要。
 # 前提：各组件已构建（-SkipBuild 可跳过重建），PDB 由 collect-pdb.ps1 收集。
 # 产出：win64 目录、zip 与 sha256、符号包目录、包内 SHA256SUMS.txt。
 param(
@@ -43,7 +43,7 @@ $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 
 if (-not $SkipBuild) {
     Step "构建 Rust 二进制" {
-        $pkgArgs = @("build", "-q", "-p", "hrafnspan-agent", "-p", "hrafnspan-viewer", "-p", "hrafnspan-relay", "-p", "hrafnspan-service", "-p", "hrafnspan-setup")
+        $pkgArgs = @("build", "-q", "-p", "hrafnspan-agent", "-p", "hrafnspan-viewer", "-p", "hrafnspan-service", "-p", "hrafnspan-setup")
         if ($Configuration -eq "release") { $pkgArgs += "--release" }
         & $cargo @pkgArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
@@ -59,7 +59,6 @@ $binDir = Join-Path $TargetDir $profileDir
 $binaries = @(
     @{ Name = "hrafnspan-agent.exe";   Path = Join-Path $binDir "hrafnspan-agent.exe" },
     @{ Name = "hrafnspan-viewer.exe";  Path = Join-Path $binDir "hrafnspan-viewer.exe" },
-    @{ Name = "hrafnspan-relay.exe";   Path = Join-Path $binDir "hrafnspan-relay.exe" },
     @{ Name = "hrafnspan-service.exe"; Path = Join-Path $binDir "hrafnspan-service.exe" },
     @{ Name = "hrafnspan-setup.exe";   Path = Join-Path $binDir "hrafnspan-setup.exe" },
     @{ Name = "hrafnspan-shell.exe";   Path = $ShellExe }
