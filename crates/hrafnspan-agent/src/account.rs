@@ -1,6 +1,7 @@
 //! 账号模式：登录信令服务器 → 注册设备 → 长连接等会话。
 //! 同步阻塞实现（ureq + WebSocket）跑独立 OS 线程，只碰控制面；画面仍走 Acceptor 的 TCP/QUIC。
 
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,18 +10,38 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 use hrafnspan_signal::account;
-use hrafnspan_signal::{encode_b64, Session, SignalClient, WsEvent};
+use hrafnspan_signal::{encode_b64, Session, SignalClient, SignalError, WsEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::auth::AuthContext;
 
-/// 心跳间隔。服务端 90 秒收不到任何帧就把设备标成离线，25 秒留了两次余量。
-const PING_EVERY: Duration = Duration::from_secs(25);
+/// 心跳间隔。55 秒一次静态 ping（可命中服务端边缘自动应答且落在代理空闲超时与服务端 TTL 内）。
+const PING_EVERY: Duration = Duration::from_secs(55);
 /// 每次等事件的超时：决定命令响应延迟与心跳精度。
 const EVENT_WAIT: Duration = Duration::from_millis(250);
-/// 登录/长连接失败后的重试间隔。
+/// 登录/长连接失败后的初始重试间隔与退避上限。
 const RECONNECT_EVERY: Duration = Duration::from_secs(5);
+const RECONNECT_MAX: Duration = Duration::from_secs(120);
+
+fn next_reconnect_delay(err: Option<&SignalError>, current: Duration) -> (Duration, Duration) {
+    if let Some(SignalError::Api {
+        status,
+        retry_after_seconds,
+        ..
+    }) = err
+    {
+        if let Some(secs) = retry_after_seconds {
+            let wait = Duration::from_secs(u64::from(*secs).max(5)).min(RECONNECT_MAX);
+            return (wait, (current * 2).min(RECONNECT_MAX));
+        }
+        if *status == 401 || *status == 403 {
+            return (RECONNECT_MAX, RECONNECT_MAX);
+        }
+    }
+    let next = (current * 2).min(RECONNECT_MAX);
+    (current, next)
+}
 
 /// 账号模式启动参数。
 ///
@@ -319,6 +340,8 @@ fn worker_loop(
 ) {
     let (mut initial_client, mut device_id) =
         initial.map_or((None, None), |(client, id)| (Some(client), id));
+    let mut backoff = RECONNECT_EVERY;
+    let mut peer_pubkeys: HashMap<String, [u8; 32]> = HashMap::new();
     loop {
         let client = match initial_client
             .take()
@@ -334,7 +357,9 @@ fn worker_loop(
                     error = %err,
                     "账号模式：登录失败，稍后重试"
                 );
-                if !wait_cmd(&cmd_rx, RECONNECT_EVERY) {
+                let (wait, next) = next_reconnect_delay(err.downcast_ref::<SignalError>(), backoff);
+                backoff = next;
+                if !wait_cmd(&cmd_rx, wait) {
                     return;
                 }
                 continue;
@@ -348,7 +373,10 @@ fn worker_loop(
                 Err(error) => {
                     config.logout_owned_session(&client);
                     warn!(event = "account_registration_retry", error = %error, "账号设备登记失败，稍后重试");
-                    if !wait_cmd(&cmd_rx, RECONNECT_EVERY) {
+                    let (wait, next) =
+                        next_reconnect_delay(error.downcast_ref::<SignalError>(), backoff);
+                    backoff = next;
+                    if !wait_cmd(&cmd_rx, wait) {
                         return;
                     }
                     continue;
@@ -359,14 +387,17 @@ fn worker_loop(
             if err.code() != "not_found" {
                 config.logout_owned_session(&client);
                 warn!(code = err.code(), error = %err, "账号设备登录授权不可用");
+                let (wait, next) = next_reconnect_delay(Some(&err), backoff);
+                backoff = next;
                 if matches!(err.code(), "device_revoked" | "device_not_found")
-                    || !wait_cmd(&cmd_rx, RECONNECT_EVERY)
+                    || !wait_cmd(&cmd_rx, wait)
                 {
                     return;
                 }
                 continue;
             }
         }
+        let mut last_err: Option<SignalError> = None;
         match client.open_socket(id) {
             Ok(socket) => {
                 info!(
@@ -375,7 +406,7 @@ fn worker_loop(
                     device_id = %id,
                     "账号长连接已建立，等会话事件"
                 );
-                let keep = run_events(
+                let (keep, saw_ready) = run_events(
                     &client,
                     &socket,
                     &config,
@@ -386,7 +417,11 @@ fn worker_loop(
                     &snapshot,
                     &cmd_rx,
                     relay_bridge.as_ref(),
+                    &mut peer_pubkeys,
                 );
+                if saw_ready {
+                    backoff = RECONNECT_EVERY;
+                }
                 let _ = socket.close();
                 // 显式 drop：DeviceSocket 的析构会 join 读线程，先关再等不会阻塞。
                 drop(socket);
@@ -401,24 +436,29 @@ fn worker_loop(
                     "账号长连接已断开，稍后重连"
                 );
             }
-            Err(err) => warn!(
-                event = "account_ws_failed",
-                route = "account",
-                code = err.code(),
-                error = %err,
-                hint = %account::hint(&err),
-                "账号长连接建立失败，稍后重试"
-            ),
+            Err(err) => {
+                warn!(
+                    event = "account_ws_failed",
+                    route = "account",
+                    code = err.code(),
+                    error = %err,
+                    hint = %account::hint(&err),
+                    "账号长连接建立失败，稍后重试"
+                );
+                last_err = Some(err);
+            }
         }
 
         config.logout_owned_session(&client);
-        if !wait_cmd(&cmd_rx, RECONNECT_EVERY) {
+        let (wait, next) = next_reconnect_delay(last_err.as_ref(), backoff);
+        backoff = next;
+        if !wait_cmd(&cmd_rx, wait) {
             return;
         }
     }
 }
 
-/// 读事件循环。返回 false 表示线程要退出（收到 Shutdown 或管道断开）。
+/// 读事件循环。返回 `(继续重连, 是否收到过 ready)`。
 #[allow(clippy::too_many_arguments)]
 fn run_events(
     client: &SignalClient,
@@ -431,10 +471,12 @@ fn run_events(
     snapshot: &Arc<Mutex<SessionSnapshot>>,
     cmd_rx: &mpsc::Receiver<AccountCmd>,
     relay_bridge: Option<&RelayBridge>,
-) -> bool {
+    peer_pubkeys: &mut HashMap<String, [u8; 32]>,
+) -> (bool, bool) {
     let mut last_ping = Instant::now();
     // 每条连接只上报一次；重连会重新进入本函数，因此换网卡/端口后自然会重报。
     let mut reported = false;
+    let mut saw_ready = false;
     loop {
         if config
             .session_file
@@ -442,18 +484,23 @@ fn run_events(
             .is_some_and(|path| !path.is_file())
         {
             close_pending(client, snapshot);
-            return false;
+            return (false, saw_ready);
         }
         // 命令优先：会话刚结束时主循环会让我们尽快关掉服务端那条记录。
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                AccountCmd::Shutdown => return false,
+                AccountCmd::Shutdown => return (false, saw_ready),
                 AccountCmd::SessionEnded(pending) => close_session(client, pending),
             }
         }
 
-        match socket.next_event(EVENT_WAIT) {
+        let event = socket.next_event(EVENT_WAIT);
+        if !matches!(event, None | Some(WsEvent::Closed)) {
+            last_ping = Instant::now();
+        }
+        match event {
             Some(WsEvent::Ready { device_id, pending }) => {
+                saw_ready = true;
                 info!(
                     event = "account_ws_ready",
                     route = "account",
@@ -520,6 +567,7 @@ fn run_events(
                         auth,
                         snapshot,
                         relay_bridge,
+                        peer_pubkeys,
                     ),
                     "answered" => {
                         // 本机是发起方才有这一条；被控端 MVP 只当目标，记一条就够了。
@@ -569,16 +617,16 @@ fn run_events(
                 "服务端拒绝了长连接上的一条消息"
             ),
             Some(WsEvent::Closed) => {
-                return true;
+                return (true, saw_ready);
             }
             Some(WsEvent::Unknown(frame)) => debug!(frame = %frame, "无法解析的长连接帧"),
             None => {}
         }
 
         if last_ping.elapsed() >= PING_EVERY {
-            if let Err(err) = socket.ping(now_ms()) {
+            if let Err(err) = socket.ping_keepalive() {
                 warn!(error = %err, "账号长连接心跳发送失败，准备重连");
-                return true;
+                return (true, saw_ready);
             }
             last_ping = Instant::now();
         }
@@ -599,6 +647,7 @@ fn on_created(
     auth: &AuthContext,
     snapshot: &Arc<Mutex<SessionSnapshot>>,
     relay_bridge: Option<&RelayBridge>,
+    peer_pubkeys: &mut HashMap<String, [u8; 32]>,
 ) {
     let session = match client.session(session_id) {
         Ok(session) => session,
@@ -637,43 +686,56 @@ fn on_created(
         return;
     }
 
-    // 会话是信令服务器证明过的：对端设备 id → 公钥。把它挂到鉴权上下文后，
-    // 对端 Hello 里带的公钥与它一致即可免配对码（签名仍然要验，见 auth.rs）。
-    let mut verified_key = None;
-    match client.devices() {
-        Ok(devices) => {
-            match devices
-                .iter()
-                .find(|device| device.id == peer_device_id)
-                .and_then(|device| device.public_key())
-            {
-                Some(public_key) => {
-                    auth.vouch_account_peer(public_key);
-                    verified_key = Some(public_key);
-                    info!(
-                        event = "account_peer_vouched",
-                        route = "account",
-                        session_id = %session_id,
-                        peer_device_id = %peer_device_id,
-                        "对端身份已由信令服务器证明，本次连接免配对码"
-                    );
-                }
-                None => warn!(
-                    event = "account_peer_unknown",
-                    route = "account",
-                    peer_device_id = %peer_device_id,
-                    "设备列表里找不到对端公钥，本次连接仍要求配对码"
-                ),
-            }
-        }
-        Err(err) => warn!(
-            event = "account_devices_failed",
+    // 会话是信令服务器证明过的：对端设备 id → 公钥。先查本机缓存，未命中再拉设备列表，减少每次建连的 HTTP 请求。
+    let mut verified_key = peer_pubkeys.get(peer_device_id).copied();
+    if let Some(public_key) = verified_key {
+        auth.vouch_account_peer(public_key);
+        info!(
+            event = "account_peer_vouched",
             route = "account",
-            code = err.code(),
-            error = %err,
-            hint = %account::hint(&err),
-            "读取设备列表失败，本次连接仍要求配对码"
-        ),
+            session_id = %session_id,
+            peer_device_id = %peer_device_id,
+            cached = true,
+            "对端身份已由信令服务器证明（命中缓存），本次连接免配对码"
+        );
+    } else {
+        match client.devices() {
+            Ok(devices) => {
+                for device in &devices {
+                    if let Some(pk) = device.public_key() {
+                        peer_pubkeys.insert(device.id.clone(), pk);
+                    }
+                }
+                match peer_pubkeys.get(peer_device_id).copied() {
+                    Some(public_key) => {
+                        auth.vouch_account_peer(public_key);
+                        verified_key = Some(public_key);
+                        info!(
+                            event = "account_peer_vouched",
+                            route = "account",
+                            session_id = %session_id,
+                            peer_device_id = %peer_device_id,
+                            cached = false,
+                            "对端身份已由信令服务器证明，本次连接免配对码"
+                        );
+                    }
+                    None => warn!(
+                        event = "account_peer_unknown",
+                        route = "account",
+                        peer_device_id = %peer_device_id,
+                        "设备列表里找不到对端公钥，本次连接仍要求配对码"
+                    ),
+                }
+            }
+            Err(err) => warn!(
+                event = "account_devices_failed",
+                route = "account",
+                code = err.code(),
+                error = %err,
+                hint = %account::hint(&err),
+                "读取设备列表失败，本次连接仍要求配对码"
+            ),
+        }
     }
 
     // 载荷只是版本标记 + 角色：不认识也不必拒绝（里面没有秘密）。
@@ -974,6 +1036,7 @@ fn wait_cmd(cmd_rx: &mpsc::Receiver<AccountCmd>, timeout: Duration) -> bool {
     }
 }
 
+#[cfg(test)]
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

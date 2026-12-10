@@ -284,6 +284,8 @@ object AccountApi {
         transport: HttpTransport = UrlConnectionTransport(),
     ): AccountRendezvous {
         val deadline = System.currentTimeMillis() + timeoutMs
+        val steps = longArrayOf(intervalMs.coerceAtLeast(100L), 600L, 1000L, 1500L, 2500L)
+        var step = 0
         var last: AccountRendezvous? = null
         while (System.currentTimeMillis() < deadline) {
             val current = readRendezvous(session, sessionId, transport)
@@ -292,8 +294,12 @@ object AccountApi {
             if (current.state == "closed" || current.state == "expired") {
                 throw AccountError("session_" + current.state, "会话已" + if (current.state == "closed") "关闭" else "过期")
             }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) break
+            val sleepMs = steps[minOf(step, steps.lastIndex)].coerceAtMost(remaining)
+            step += 1
             try {
-                Thread.sleep(intervalMs)
+                Thread.sleep(sleepMs)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw AccountError("interrupted", "等待会话被中断")

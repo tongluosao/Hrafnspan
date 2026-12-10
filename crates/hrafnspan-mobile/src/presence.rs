@@ -10,11 +10,13 @@ use hrafnspan_proto::message::CAP_NO_AUTH;
 use hrafnspan_signal::presence::{PresenceClient, MAX_ENDPOINTS};
 
 const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2500);
+const PRESENCE_LOOKUP_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// 只用于已信任设备，保存的是设备 ID 和固定 TLS 证书摘要。
 pub(super) struct Presence {
     server: String,
     peer: TrustedPeer,
+    last_lookup: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
 }
 
 impl Presence {
@@ -33,6 +35,7 @@ impl Presence {
                 device_id: read_hex(id)?,
                 certificate: read_hex(certificate)?,
             },
+            last_lookup: std::sync::Mutex::new(None),
         })
     }
 
@@ -62,23 +65,41 @@ impl Presence {
         let Some(path) = attempt.identity_path.clone() else {
             return Err(primary);
         };
-        let server = self.server.clone();
-        let target = self.peer.device_id;
-        let lookup = tokio::task::spawn_blocking(move || {
-            let identity = ClientIdentity::from_bytes(&std::fs::read(path).ok()?).ok()?;
-            PresenceClient::with_timeout(&server, Duration::from_secs(2))
-                .lookup(&identity, &target)
-                .ok()
-        })
-        .await;
-        let Ok(Some(reply)) = lookup else {
-            return Err(primary);
+        let cached_endpoints = self.last_lookup.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < PRESENCE_LOOKUP_COOLDOWN)
+                .map(|(_, eps)| eps.clone())
+        });
+        let endpoints = if let Some(eps) = cached_endpoints {
+            eps
+        } else {
+            let server = self.server.clone();
+            let target = self.peer.device_id;
+            let lookup = tokio::task::spawn_blocking(move || {
+                let identity = ClientIdentity::from_bytes(&std::fs::read(path).ok()?).ok()?;
+                PresenceClient::with_timeout(&server, Duration::from_secs(2))
+                    .lookup(&identity, &target)
+                    .ok()
+            })
+            .await;
+            let eps = match lookup {
+                Ok(Some(reply)) => reply.endpoints,
+                _ => Vec::new(),
+            };
+            if let Ok(mut guard) = self.last_lookup.lock() {
+                *guard = Some((std::time::Instant::now(), eps.clone()));
+            }
+            eps
         };
+        if endpoints.is_empty() {
+            return Err(primary);
+        }
 
         let old_address = attempt.connect.parse::<SocketAddr>().ok();
         let mut last_error = primary;
         let mut identity_error = None;
-        for address in reply.endpoints.iter().take(MAX_ENDPOINTS) {
+        for address in endpoints.iter().take(MAX_ENDPOINTS) {
             let Ok(address) = address.parse::<SocketAddr>() else {
                 continue;
             };

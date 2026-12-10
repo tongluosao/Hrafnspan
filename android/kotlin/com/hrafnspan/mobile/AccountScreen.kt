@@ -51,14 +51,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 
-private fun localAccountDevice(context: Context, session: AccountSession): AccountDevice {
+private fun localIdentityPubkey(context: Context): String {
     val buffer = ByteBuffer.allocateDirect(160)
     val written = Native.clientPublicKey(context.filesDir.absolutePath, buffer)
     if (written <= 0) throw AccountError("identity_failed", "读取本机身份失败（$written）")
     val bytes = ByteArray(written)
     buffer.position(0)
     buffer.get(bytes)
-    return AccountApi.ensureLocalDevice(session, Build.MODEL.orEmpty(), String(bytes, Charsets.UTF_8))
+    return String(bytes, Charsets.UTF_8).trim()
+}
+
+private fun localAccountDevice(context: Context, session: AccountSession): AccountDevice {
+    return AccountApi.ensureLocalDevice(session, Build.MODEL.orEmpty(), localIdentityPubkey(context))
 }
 
 /** 账号模式入口页：登录 → 账号下的设备列表 → 点设备直接连 / 本地别名 / 本地隐藏；与直连设备共用同一个 HomeActivity 与同一套配色，返回即回设备列表。
@@ -71,6 +75,7 @@ fun AccountScreen(
     store: AccountStore,
     defaults: SessionDefaults,
     showHomeDevices: Boolean = false,
+    isForeground: Boolean = true,
     devicePrefs: AccountDevicePrefs,
     /** 本机直连设备列表（只读快照）：导入页据此判「同地址已在列表中」。 */
     localDevices: () -> List<Device>,
@@ -99,6 +104,9 @@ fun AccountScreen(
     /** 正在建立账号会话的设备 id：卡片上给一行进度，避免用户重复点。 */
     var connectingId by remember { mutableStateOf("") }
     var nonce by remember { mutableStateOf(0) }
+    var handledNonce by remember(session?.cookie) { mutableStateOf(-1) }
+    var lastRefreshMs by remember(session?.cookie) { mutableStateOf(0L) }
+    var cachedLocalId by remember(session?.cookie) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     // 本地别名和隐藏状态变更时重新计算设备列表。
@@ -113,20 +121,30 @@ fun AccountScreen(
     val skin = currentSkin()
     val palette = skin.palette()
 
-    LaunchedEffect(showHomeDevices, session?.cookie, nonce) {
-        if (!showHomeDevices) return@LaunchedEffect
+    LaunchedEffect(showHomeDevices, isForeground, session?.cookie, nonce) {
+        if (!showHomeDevices || !isForeground) return@LaunchedEffect
         val current = session ?: return@LaunchedEffect
+        val forced = nonce != handledNonce
+        handledNonce = nonce
+        if (!forced && devices.isNotEmpty() && lastRefreshMs > 0L) {
+            val ageMs = System.currentTimeMillis() - lastRefreshMs
+            if (ageMs in 0 until 30_000L) {
+                delay(120_000L - ageMs)
+            }
+        }
         busy = true
         error = null
-        var localId: String? = null
         while (true) {
-            val knownId = localId
+            val knownId = cachedLocalId
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val id = knownId ?: runCatching { localAccountDevice(context, current).id }
-                        .onFailure { Log.w(TAG, "登记本机账号设备失败", it) }
-                        .getOrNull()
-                    id to AccountApi.devices(current)
+                    val list = AccountApi.devices(current)
+                    val id = knownId ?: runCatching {
+                        val pubkey = localIdentityPubkey(context)
+                        list.firstOrNull { it.pubkey == pubkey }?.id
+                            ?: AccountApi.ensureLocalDevice(current, Build.MODEL.orEmpty(), pubkey).id
+                    }.onFailure { Log.w(TAG, "登记本机账号设备失败", it) }.getOrNull()
+                    id to list
                 }
             }
             busy = false
@@ -144,11 +162,12 @@ fun AccountScreen(
                 break
             }
             result.onSuccess { (id, list) ->
-                localId = id
+                cachedLocalId = id
+                lastRefreshMs = System.currentTimeMillis()
                 error = null
                 devices = list.filterNot { it.id == id }
             }.onFailure { error = it.message ?: "读取设备列表失败" }
-            delay(15_000)
+            delay(120_000)
         }
     }
 
@@ -174,8 +193,10 @@ fun AccountScreen(
                     val signaling = async(Dispatchers.IO) {
                         try {
                             Result.success(runInterruptible {
-                                val me = localAccountDevice(context, current)
-                                if (me.id == device.id) {
+                                val meId = cachedLocalId ?: localAccountDevice(context, current).id.also {
+                                    cachedLocalId = it
+                                }
+                                if (meId == device.id) {
                                     throw AccountError("same_device", "这就是本机，不能连接自己")
                                 }
                                 val prepared = Native.prepareAccountUdp(
@@ -187,7 +208,7 @@ fun AccountScreen(
                                     throw AccountError("no_public_udp", "没有可用的公网 UDP 地址，请检查 STUN 或额外公网 IP")
                                 }
                                 val created = AccountApi.createRendezvous(
-                                    current, me.id, device.id,
+                                    current, meId, device.id,
                                     udpCandidates = prepared.substringAfter('\n', ""),
                                 )
                                 val answered = AccountApi.waitAnswered(current, created.id)

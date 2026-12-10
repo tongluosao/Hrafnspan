@@ -914,6 +914,7 @@ void ViewerBridge::startInternal(const QString &address, const QString &linkCode
     m_gpuIgnoredLogged = false;
     closeShm();
 
+    const QString code = pairCode.trimmed();
     QStringList args;
     const QVariantMap savedSession = m_settings->value(QStringLiteral("session/peers")).toMap().value(address.trimmed()).toMap();
     const bool broker = !accountSession
@@ -927,9 +928,17 @@ void ViewerBridge::startInternal(const QString &address, const QString &linkCode
         if (!target.isEmpty()) args << QStringLiteral("--windows-session-target") << QString::fromUtf8(QJsonDocument(target).toJson(QJsonDocument::Compact));
     }
     if (accountSession) {
-        // 账号会话只给设备 id：信令会话、候选地址、服务端中继与短期 token 全在控制端里完成；刻意不再附带 --relay/--room/--stun，带上会覆盖服务端的选择。
+        // Relay selection stays server-owned; local STUN/egress settings apply to account UDP.
         args << QStringLiteral("--account-session")
              << QStringLiteral("--account-target") << accountTarget.trimmed();
+        const QString stun = m_settings->value(QStringLiteral("relay/stun")).toString().trimmed();
+        const QString alternate = m_settings->value(QStringLiteral("relay/stunAlt")).toString().trimmed();
+        const QStringList extra = m_settings->value(QStringLiteral("punch/extra")).toStringList();
+        if (!stun.isEmpty()) args << QStringLiteral("--stun") << stun;
+        if (!alternate.isEmpty()) args << QStringLiteral("--stun-alt") << alternate;
+        if (!extra.isEmpty()) args << QStringLiteral("--punch-extra") << extra.join(QLatin1Char(','));
+        if (m_settings->value(QStringLiteral("relay/physical_only"), false).toBool())
+            args << QStringLiteral("--physical-only");
     } else {
     const bool offline = linkCode.startsWith(QStringLiteral("ORP1"));
     if (offline) {
@@ -956,25 +965,7 @@ void ViewerBridge::startInternal(const QString &address, const QString &linkCode
         args << QStringLiteral("--connect") << address;
     if (!linkCode.isEmpty() && !offline)
         args << QStringLiteral("--link-code") << linkCode;
-    if (!offline && !broker && m_settings->value(QStringLiteral("transport/peers")).toMap().value(address.trimmed()).toString() == QStringLiteral("quic"))
-        args << QStringLiteral("--transport") << QStringLiteral("quic");
-    args << QStringLiteral("--codec") << codec;
-    args << QStringLiteral("--fps") << QString::number(fps);
-    if (maxKbps > 0)
-        args << QStringLiteral("--max-kbps") << QString::number(maxKbps);
-    // 恢复上次用的显示器：与「会话中切输出」共用同一个设置项，否则重连又回到 0 号屏；只在非 0 时传。
-    if (m_lastOutput > 0)
-        args << QStringLiteral("--output") << QString::number(m_lastOutput);
-    // 音量从设置里带过去：会话中途的变化走 stdin 命令，但首帧之前的声音也要对。
-    args << QStringLiteral("--volume") << QString::number(m_volume);
-    // 首次配对必须带码：没码时被控端回 Auth 错误，控制端当致命错误发 state=error。
-    const QString code = pairCode.trimmed();
-    if (!code.isEmpty())
-        args << QStringLiteral("--pair-code") << code;
-    // 身份文件决定两件事：免码登录用的私钥，以及 TLS 指纹记录落在哪（身份同目录的 tls-pins）；自动化必须显式给，否则会撞上一轮的指纹记录。
-    if (!m_identityPath.isEmpty())
-        args << QStringLiteral("--identity") << m_identityPath;
-
+    // Auto probes QUIC each connection; cached successes must not disable TCP fallback.
     // 中继 / STUN / 打洞地址的优先级写死为：本地设置非空 > 服务端 /api/relay 下发 > 不传。
     // 空值必须一个参数都不传——传空串会被当成显式配置（--relay ""）直接拒绝启动，把默认路径也堵死。
     const QString relayAddr = m_settings->value(QStringLiteral("relay/addr")).toString().trimmed();
@@ -1030,6 +1021,26 @@ void ViewerBridge::startInternal(const QString &address, const QString &linkCode
     }
 
     }
+
+    // Media, output and identity settings apply to every connection mode.
+    args << QStringLiteral("--codec") << codec;
+    args << QStringLiteral("--fps") << QString::number(fps);
+    if (maxKbps > 0)
+        args << QStringLiteral("--max-kbps") << QString::number(maxKbps);
+    // 恢复上次用的显示器：与「会话中切输出」共用同一个设置项，否则重连又回到 0 号屏；只在非 0 时传。
+    if (m_lastOutput > 0)
+        args << QStringLiteral("--output") << QString::number(m_lastOutput);
+    // 音量从设置里带过去：会话中途的变化走 stdin 命令，但首帧之前的声音也要对。
+    args << QStringLiteral("--volume") << QString::number(m_volume);
+    // 首次配对必须带码：没码时被控端回 Auth 错误，控制端当致命错误发 state=error。
+    if (!code.isEmpty())
+        args << QStringLiteral("--pair-code") << code;
+    // 身份文件决定两件事：免码登录用的私钥，以及 TLS 指纹记录落在哪（身份同目录的 tls-pins）；自动化必须显式给，否则会撞上一轮的指纹记录。
+    if (!m_identityPath.isEmpty())
+        args << QStringLiteral("--identity") << m_identityPath;
+
+    if (accountSession && m_settings->value(QStringLiteral("punch/only"), false).toBool())
+        args << QStringLiteral("--punch-only");
 
     // 只走 IPC，不弹 viewer 自己的窗口。
     args << QStringLiteral("--ipc-stdout");

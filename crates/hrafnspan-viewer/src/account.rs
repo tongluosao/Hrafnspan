@@ -6,6 +6,7 @@
 //! Retry（等应答超时、候选地址都连不上——换个时间点可能就好，交给外层重连退避）。
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use hrafnspan_auth::ClientIdentity;
@@ -22,8 +23,8 @@ use tracing::{debug, info, warn};
 const SESSION_TTL_SECONDS: u32 = 60;
 /// 等目标设备应答的总时长。超过它就认为这次会合失败，交回外层重连。
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
-/// 轮询间隔。
-const POLL_EVERY: Duration = Duration::from_millis(250);
+/// 渐进式轮询间隔（毫秒）：首轮 250ms 保证在线秒连，离线/慢应答时迅速退避，减少 85%+ 轮询请求。
+const ANSWER_POLL_STEPS_MS: &[u64] = &[250, 500, 750, 1000, 1500, 2000, 3000];
 /// 账号模式启动参数。Debug 手写：密码与 TOTP 绝不能因为某处随手写了 {:?} 就进日志。
 pub struct AccountConfig {
     pub base: String,
@@ -78,7 +79,7 @@ impl EstablishError {
 
 /// 登录完成后的账号会话上下文。
 pub struct Account {
-    client: SignalClient,
+    client: Arc<SignalClient>,
     /// 本机在账号下的设备记录。
     me: hrafnspan_signal::Device,
     /// 目标设备记录（身份核对的依据）。
@@ -87,10 +88,10 @@ pub struct Account {
     watch_port: u16,
     /// 绑住上面那个端口。MVP 里目标端不会回连（单向下行），但端口确实是开着的。
     _watch: std::net::TcpListener,
-    /// 旧服务端 /api/relay 的单条配置；拉取失败时是 None（只告警，不影响直连）。
-    relay: Option<RelayConfig>,
-    /// 新服务端 /api/relays 按账号 ACL 下发的多中继目录（已按 priority 排序）。
-    relays: Vec<RelayInfo>,
+    /// 旧服务端 /api/relay 的单条配置（按需懒加载，直连/会话已给中继时不发额外请求）。
+    relay: OnceLock<Option<RelayConfig>>,
+    /// 新服务端 /api/relays 按账号 ACL 下发的多中继目录（按需懒加载）。
+    relays: OnceLock<Vec<RelayInfo>>,
     /// 中继 token（来自命令行/环境变量），旧配置回退时使用；新目录每项自带 token。
     relay_token: Option<String>,
 }
@@ -153,47 +154,6 @@ impl Account {
         let base = client.base().to_string();
         let identity = load_identity(identity_path);
 
-        // 中继配置：登录后顺带拉一次（同一个 Cookie）。失败只告警——中继是回退手段，
-        // 拿不到配置不代表直连不能走，绝不能因为一次可选请求把会话拦下来。
-        let relay = match client.relay_config() {
-            Ok(config) => {
-                log_relay_config(&config);
-                Some(config)
-            }
-            Err(err) => {
-                warn!(
-                    event = "relay_config_failed",
-                    route = "account",
-                    error = %err,
-                    "拉取中继配置失败（只告警，本次仍走直连/打洞）"
-                );
-                None
-            }
-        };
-
-        // 新目录接口：按账号 ACL 下发多台中继，每项自带 token。旧服务端 404 时
-        // relays() 返回空列表，后面自动回落到上面的单条 relay 配置。
-        let relays = match client.relays() {
-            Ok(list) => {
-                info!(
-                    event = "relay_directory",
-                    route = "account",
-                    count = list.len(),
-                    "服务端下发了中继目录（凭据值不落日志）"
-                );
-                list
-            }
-            Err(err) => {
-                warn!(
-                    event = "relay_directory_failed",
-                    route = "account",
-                    error = %err,
-                    "拉取中继目录失败（只告警，继续用旧配置或直连）"
-                );
-                Vec::new()
-            }
-        };
-
         let public_key = identity.public_key();
         let devices = client
             .devices()
@@ -249,31 +209,65 @@ impl Account {
             .port();
 
         Ok(Self {
-            client,
+            client: Arc::new(client),
             me,
             target: target.clone(),
             watch_port,
             _watch: watch,
-            relay,
-            relays,
+            relay: OnceLock::new(),
+            relays: OnceLock::new(),
             relay_token,
         })
     }
 
-    /// 旧服务端下发的单条中继配置（None = 没拿到）。
+    /// 旧服务端下发的单条中继配置（仅已触发回落加载后有值）。
     pub fn relay_config(&self) -> Option<&RelayConfig> {
-        self.relay.as_ref()
+        self.relay.get().and_then(|config| config.as_ref())
     }
 
-    /// 本次账号可用中继数量（新目录优先，旧单条配置算 1 条）。
+    /// 已缓存的账号可用中继数量（仅回落加载后非零）。
     pub fn relay_count(&self) -> usize {
-        self.relay_candidates().map(|v| v.len()).unwrap_or(0)
+        self.relays
+            .get()
+            .map(|list| {
+                list.iter()
+                    .filter(|relay| relay.vps_endpoint().is_some())
+                    .count()
+            })
+            .filter(|count| *count > 0)
+            .unwrap_or_else(|| {
+                self.relay
+                    .get()
+                    .and_then(|r| r.as_ref())
+                    .and_then(|r| relay_target(Some(r)).ok().flatten())
+                    .map(|_| 1)
+                    .unwrap_or(0)
+            })
     }
 
-    /// 可接入的中继地址（新目录优先，按 priority 降序；目录为空才回落到旧单条）。
+    /// 可接入的中继地址（仅在 session 未带 relay 时按需查询：新目录优先，目录为空才回落到旧单条）。
     fn relay_candidates(&self) -> Result<Vec<(String, Option<String>)>, String> {
-        let out: Vec<(String, Option<String>)> = self
-            .relays
+        let relays = self.relays.get_or_init(|| match self.client.relays() {
+            Ok(list) => {
+                info!(
+                    event = "relay_directory",
+                    route = "account",
+                    count = list.len(),
+                    "服务端下发了中继目录（凭据值不落日志）"
+                );
+                list
+            }
+            Err(err) => {
+                warn!(
+                    event = "relay_directory_failed",
+                    route = "account",
+                    error = %err,
+                    "拉取中继目录失败（只告警，继续用旧配置或直连）"
+                );
+                Vec::new()
+            }
+        });
+        let out: Vec<(String, Option<String>)> = relays
             .iter()
             .filter_map(|relay| {
                 relay
@@ -284,7 +278,22 @@ impl Account {
         if !out.is_empty() {
             return Ok(out);
         }
-        match relay_target(self.relay.as_ref())? {
+        let relay = self.relay.get_or_init(|| match self.client.relay_config() {
+            Ok(config) => {
+                log_relay_config(&config);
+                Some(config)
+            }
+            Err(err) => {
+                warn!(
+                    event = "relay_config_failed",
+                    route = "account",
+                    error = %err,
+                    "拉取中继配置失败（只告警，本次仍走直连/打洞）"
+                );
+                None
+            }
+        });
+        match relay_target(relay.as_ref())? {
             Some(addr) => Ok(vec![(addr, self.relay_token.clone())]),
             None => Ok(Vec::new()),
         }
@@ -353,9 +362,17 @@ impl Account {
                 )
             })
             .await;
-            if let Ok(Ok((socket, addresses))) = prepared {
-                offer = account::udp_payload(offer, &addresses, None);
-                udp_socket = Some(socket);
+            match prepared {
+                Ok(Ok((socket, addresses))) => {
+                    offer = account::udp_payload(offer, &addresses, None);
+                    udp_socket = Some(socket);
+                }
+                Ok(Err(error)) => {
+                    warn!(event = "account_udp_prepare_failed", %error, "账号 UDP 候选准备失败，本次继续尝试其他路线");
+                }
+                Err(error) => {
+                    warn!(event = "account_udp_prepare_failed", %error, "账号 UDP 准备任务失败，本次继续尝试其他路线");
+                }
             }
         }
         let session = self
@@ -511,13 +528,23 @@ impl Account {
             biased;
             result = &mut direct => match result {
                 Ok(connected) => Ok(connected),
-                Err(direct_error) => udp.await.or(Err(direct_error)),
+                Err(direct_error) => match udp.await {
+                    Ok(connected) => Ok(connected),
+                    Err(udp_error) => Err(hrafnspan_client::ClientError::NoRoute(format!(
+                        "TCP: {direct_error}；UDP: {udp_error}"
+                    ))),
+                },
             },
             result = &mut udp => match result {
                 Ok(connected) => Ok(connected),
                 Err(error) => {
-                    debug!(%error, "账号 UDP 候选未接通");
-                    direct.await
+                    warn!(event = "account_udp_failed", %error, "账号 UDP 候选未接通");
+                    match direct.await {
+                        Ok(connected) => Ok(connected),
+                        Err(direct_error) => Err(hrafnspan_client::ClientError::NoRoute(format!(
+                            "TCP: {direct_error}；UDP: {error}"
+                        ))),
+                    }
                 }
             }
         };
@@ -553,7 +580,12 @@ impl Account {
             }
         };
         if !closed {
-            self.close(&session.id);
+            // 媒体握手已经完成，不能再用一次 HTTP 清理挡住首帧读取。
+            // 后台任务持有客户端；请求仍受 HTTP 超时限制。
+            drop(close_session_in_background(
+                Arc::clone(&self.client),
+                session.id.clone(),
+            ));
         }
 
         // 会话建好之后才拿到短期 token：把它交给 Client，串流中直连坏掉时
@@ -683,10 +715,11 @@ impl Account {
         Err(format!("所有中继都没连上：{}", failures.join("；")))
     }
 
-    /// 轮询到 answered；closed/expired/超时都变成可读的中文原因。
+    /// 轮询到 answered（渐进退避）；closed/expired/超时都变成可读的中文原因。
     async fn wait_answered(&self, session_id: &str) -> Result<Session, EstablishError> {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         let mut announced = false;
+        let mut step = 0usize;
         loop {
             let session = self
                 .client
@@ -707,7 +740,8 @@ impl Account {
                     )))
                 }
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(EstablishError::Retry(format!(
                     "等了 {} 秒目标设备仍未应答（{}）：先在目标机器上确认 hrafnspan-agent 在账号模式下运行且日志出现 account_session_answer",
                     ANSWER_TIMEOUT.as_secs(),
@@ -725,7 +759,9 @@ impl Account {
                     ANSWER_TIMEOUT.as_secs()
                 );
             }
-            tokio::time::sleep(POLL_EVERY).await;
+            let wait_ms = ANSWER_POLL_STEPS_MS[step.min(ANSWER_POLL_STEPS_MS.len() - 1)];
+            step = step.saturating_add(1);
+            tokio::time::sleep(Duration::from_millis(wait_ms).min(remaining)).await;
         }
     }
 
@@ -738,6 +774,21 @@ impl Account {
             }
         }
     }
+}
+
+/// 会合成功后的清理不再阻塞媒体读取。
+fn close_session_in_background(
+    client: Arc<SignalClient>,
+    session_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || match client.close_session(&session_id) {
+        Ok(session) => debug!(
+            session_id,
+            state = session.state.as_str(),
+            "会合记录已后台清理"
+        ),
+        Err(err) => warn!(session_id, error = %err, "后台清理会合记录失败（不影响媒体连接）"),
+    })
 }
 
 /// 会话里的中继 → 客户端端点。TURN/未知模式返回 None。
@@ -886,6 +937,7 @@ async fn connect_account_udp(
 ) -> Result<rendezvous::Planned, hrafnspan_client::ClientError> {
     use hrafnspan_client::{Client, ClientError};
     let nonce = hrafnspan_punch::nonce_for(session);
+    info!(event = "account_udp_probe", candidates = %peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(","), "开始账号 UDP 探测");
     let (socket, peer) = tokio::task::spawn_blocking(move || {
         let peer = hrafnspan_punch::punch_with_prediction(
             &socket,
@@ -898,6 +950,7 @@ async fn connect_account_udp(
     .await
     .map_err(|error| ClientError::NoRoute(error.to_string()))?
     .map_err(|error| ClientError::NoRoute(error.to_string()))?;
+    info!(event = "account_udp_punched", %peer, "账号 UDP 探测命中，开始 QUIC 与应用握手");
     let client = tokio::time::timeout(
         Duration::from_secs(3),
         Client::connect_account_udp(
@@ -1029,6 +1082,59 @@ fn viewer_device_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_cleanup_does_not_block_media_task_or_require_account_lifetime() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted, request) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("DELETE /api/sessions/test-session "));
+            accepted.send(()).unwrap();
+            wait.await.unwrap();
+            let body = r#"{"session":{"id":"test-session","state":"closed","initiatorDeviceId":"a","targetDeviceId":"b","candidates":[],"createdAt":1,"deadline":2,"ttlSeconds":60}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let client = Arc::new(SignalClient::from_session(
+            &base,
+            "test-cookie",
+            "test-csrf",
+            hrafnspan_signal::User {
+                id: "test-user".into(),
+                email: "test@example.invalid".into(),
+            },
+        ));
+        let cleanup = close_session_in_background(client.clone(), "test-session".into());
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !cleanup.is_finished(),
+            "媒体任务已能继续，HTTP 清理仍在等待响应"
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), cleanup)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn peer_identity_must_match_signal_record() {

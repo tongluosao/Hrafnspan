@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -88,6 +89,8 @@ public:
     Q_INVOKABLE void logout();
     // 重新拉设备列表（复用已存 cookie）；未登录时什么也不做。
     Q_INVOKABLE void refresh();
+    // 仅在距离上次成功刷新超过 minAgeMs 时才刷新（切回前台/断开会话后复用，避免重复请求）。
+    Q_INVOKABLE void refreshIfStale(int minAgeMs = 30000);
     Q_INVOKABLE void revokeDevice(const QString &id);
     // 重新读账号设备表（分页抓全）；登录成功后自动调一次，这里给「刷新列表」按钮用。
     Q_INVOKABLE void refreshAccountDevices();
@@ -201,6 +204,7 @@ private:
     QString m_importHint;
     // refreshAll() 的第二步：设备列表刷完就补账号设备表。
     bool m_tableAfterDevices = false;
+    QElapsedTimer m_lastRefreshTimer;
     // 导入分批状态（CLI 单次上限 50 台，见 account_cli.rs MAX_ADDRESS_LOOKUPS）；结束后清零。
     QStringList m_importIds;
     int m_importCursor = 0;

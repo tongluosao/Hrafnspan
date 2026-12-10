@@ -109,6 +109,11 @@ impl DeviceSocket {
         self.send_json("{\"type\":\"sync\"}")
     }
 
+    /// 静态心跳帧：不带动态时间戳，可命中服务端 WebSocket 自动应答以减少计费唤醒。
+    pub fn ping_keepalive(&self) -> Result<(), SignalError> {
+        self.send_json("{\"type\":\"ping\"}")
+    }
+
     /// 心跳。建议每 25 秒一次（服务端 90 秒收不到任何消息会标记离线）。
     pub fn ping(&self, ts_ms: i64) -> Result<(), SignalError> {
         self.send_json(&format!("{{\"type\":\"ping\",\"ts\":{ts_ms}}}"))
@@ -329,6 +334,13 @@ mod tests {
             WsEvent::Pong {
                 ts: 10,
                 server_ts: 12
+            }
+        );
+        assert_eq!(
+            parse_event("{\"type\":\"pong\"}"),
+            WsEvent::Pong {
+                ts: 0,
+                server_ts: 0
             }
         );
         assert_eq!(

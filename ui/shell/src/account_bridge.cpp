@@ -317,6 +317,15 @@ void AccountBridge::refresh()
     run(args, QStringLiteral("devices"));
 }
 
+void AccountBridge::refreshIfStale(int minAgeMs)
+{
+    if (m_busy || !signedIn())
+        return;
+    if (m_lastRefreshTimer.isValid() && m_lastRefreshTimer.elapsed() < minAgeMs)
+        return;
+    refresh();
+}
+
 void AccountBridge::checkAuthConfig(const QString &server)
 {
     const QString base = server.trimmed();
@@ -830,7 +839,10 @@ void AccountBridge::onFinished(int exitCode, QProcess::ExitStatus status)
         if (purpose == QLatin1String("revoke")) {
             setBusy(false);
             setError(QString());
-            QTimer::singleShot(0, this, [this]() { refreshAll(); });
+            if (!m_accountDeviceRows.isEmpty())
+                QTimer::singleShot(0, this, [this]() { refreshAll(); });
+            else
+                QTimer::singleShot(0, this, [this]() { refresh(); });
             return;
         }
         if (purpose == QLatin1String("auth-config")) {
@@ -896,6 +908,7 @@ void AccountBridge::onFinished(int exitCode, QProcess::ExitStatus status)
         }
         applyDevices(obj.value(QStringLiteral("devices")).toArray());
         saveLogin(m_server, m_email);
+        m_lastRefreshTimer.restart();
         setError(QString());
         setBusy(false);
         setState(QStringLiteral("signed-in"));
@@ -906,8 +919,10 @@ void AccountBridge::onFinished(int exitCode, QProcess::ExitStatus status)
         }
         if (purpose == QLatin1String("login")) {
             emit loginFinished(true);
-            // 登录成功顺手读一遍账号设备表，导入区一打开就有数据。
-            QTimer::singleShot(0, this, [this]() { refreshAccountDevices(); });
+            if (m_tableAfterDevices) {
+                m_tableAfterDevices = false;
+                QTimer::singleShot(0, this, [this]() { refreshAccountDevices(); });
+            }
         }
         return;
     }

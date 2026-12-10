@@ -53,6 +53,17 @@ class HomeActivity : ComponentActivity() {
 
     /** 回到前台就 +1，入口页据此重探设备在线状态；自己重写 onResume 而不是用 LocalLifecycleOwner（当前 Compose 版本里那个 API 已搬走）。 */
     private var resumeTick by mutableIntStateOf(0)
+    private var isForeground by mutableStateOf(false)
+
+    override fun onStart() {
+        super.onStart()
+        isForeground = true
+    }
+
+    override fun onStop() {
+        isForeground = false
+        super.onStop()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -272,6 +283,7 @@ private fun HomeScreen(
             store = account,
             defaults = defaults,
             showHomeDevices = inline,
+            isForeground = isForeground,
             devicePrefs = accountDevices,
             // 账号设备表没有地址：导入页要知道本机已有哪些地址，才能在勾选前就标出「本机已有」。
             localDevices = { list },
